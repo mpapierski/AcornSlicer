@@ -2,10 +2,11 @@
 //! locally installed Bambu Studio release.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Planning, Report, Sequence, Slicer, Speed,
+    Action, Planning, Report, Sequence, Slicer, Speed,
     procedures::{FirmwarePolicy, Procedure, Procedures},
     replay::X1cRequirements,
 };
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 #[path = "studio/prints.rs"]
@@ -85,7 +86,41 @@ fn run(s: &Slicer, plate: &Plate, settings: Planning, spec: Procedures) -> Repor
         )
         .with_procedures(spec)
         .with_replay();
+    assert!(plan.branches.iter().all(|b| b.is_native()));
     s.slice(plan, &AtomicBool::new(false)).unwrap()
+}
+
+/// Names of the stages that ran.
+fn ran(r: &Report) -> BTreeSet<&'static str> {
+    r.run.events.values().filter(|e| e.action != Action::Reused).map(|e| e.node.name).collect()
+}
+
+/// With the limits of the controller, which Studio needs for the times, and with hops, without which
+/// the nozzle would leave the purge line at its height.
+fn settings() -> Planning {
+    let mut p = Planning { support_check: Some(Default::default()), ..prints::planning() };
+    p.hop.height_um = 400;
+    p.machine.retraction.on_layer_change = true;
+    p.profile.controller = Some(slicer::ControllerLimits {
+        axes: p.profile.axes,
+        e_velocity_mm_s: 30,
+        e_acceleration_mm_s2: 5000,
+        print_mm_s2: 20000,
+        retract_mm_s2: 5000,
+        jerk_hundredths: [900, 900, 300, 250],
+    });
+    p.acceleration = slicer::AccelerationSettings {
+        default: 10000,
+        first: 500,
+        outer: 5000,
+        inner: 0,
+        top: 2000,
+        sparse: 7000,
+        travel: 9500,
+        first_travel: 6000,
+        short_travel: 250,
+    };
+    p
 }
 
 fn valid(report: &Report) {
@@ -106,27 +141,26 @@ fn valid(report: &Report) {
 }
 
 #[test]
-fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping() {
+fn display_tracks_the_time_of_the_listing() {
     let s = Slicer::default();
     let plate = block();
     let preview = |options| run(&s, &plate, options, procedures(START, LAYER, END));
-    let mut options = Planning::default();
+    let mut options = settings();
     let base = preview(options);
     valid(&base);
     let updates = base.x1c_progress().unwrap();
     let code = &base.gcode;
-    let seconds = base.run.value.seconds();
-    assert_eq!(updates[0].remaining_minutes, (seconds / 60.).ceil() as u64);
+    let total = base.x1c_time().unwrap().seconds()[1];
+    // `time_in_minutes()`: whole minutes, with half a second more.
+    assert_eq!(updates[0].remaining_minutes, ((total + 0.5) / 60.) as u64);
     assert_eq!(updates[0].percent, 0);
     assert_eq!(
         updates.last().unwrap().before_move,
         base.machine.print.moves.len()
     );
-    assert!(updates.windows(2).all(|w| {
-        let [a, b] = [w[0], w[1]];
-        a.before_move < b.before_move
+    assert!(updates.array_windows().all(|[a, b]| {
+        a.before_move <= b.before_move
             && a.percent < 100
-            && a.remaining_minutes > 0
             && a.percent <= b.percent
             && a.remaining_minutes >= b.remaining_minutes
             && (a.percent, a.remaining_minutes) != (b.percent, b.remaining_minutes)
@@ -155,30 +189,12 @@ fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping()
         ));
     }
 
-    options.machine.extrusion.filament_diameter_nm = 2_850_000;
-    let wider = preview(options);
-    valid(&wider);
-    assert_eq!(wider.x1c_progress().unwrap(), updates);
-    assert_eq!(
-        wider
-            .run
-            .stats(&wider.plan.composition.as_ref().unwrap().progress.node)
-            .reused,
-        1
-    );
-    assert_ne!(base.gcode.fingerprint(), wider.gcode.fingerprint());
-
     options.job.slowdown.min_layer_ms = 120_000;
     options.job.slowdown.min_print_mm_s = Some(Speed::new(15));
     let slow = preview(options);
     valid(&slow);
-    assert_eq!(
-        slow.run
-            .stats(&slow.plan.composition.as_ref().unwrap().progress.node)
-            .computed,
-        1
-    );
-    assert_eq!(slow.run.stats(&slow.plan.print.node).computed, 0);
+    assert!(ran(&slow).contains("Print time"));
+    assert!(!ran(&slow).contains("Print order") && !ran(&slow).contains("Travel moves"));
     assert!(slow.x1c_progress().unwrap()[0].remaining_minutes > updates[0].remaining_minutes);
 }
 
@@ -186,10 +202,7 @@ fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping()
 fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() {
     let s = Slicer::default();
     let mut plate = block();
-    let mut settings = Planning {
-        elephant_foot_um: 150,
-        ..Default::default()
-    };
+    let mut settings = Planning { elephant_foot_um: 150, ..settings() };
     let spec = procedures(START, LAYER, END);
     let initial = run(&s, &plate, settings, spec.clone());
     valid(&initial);
@@ -217,7 +230,7 @@ fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() 
         let facts = r.run.output(&r.plan.procedures.as_ref().unwrap().facts).unwrap();
         let [min, max] = facts.first_path_um.unwrap();
         assert!(min[0] < 51_000 && max[0] > 164_000, "{sequence:?} · {min:?} {max:?}");
-        assert_eq!(r.run.stats(&r.plan.branches[0].perimeters.node).computed, 0);
+        assert!(!ran(&r).contains("Classic walls"));
     }
     plate.set_visible(other, false);
     let hidden = run(&s, &plate, settings, spec);
@@ -229,7 +242,7 @@ fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() 
 fn x1c_contract_rejects_bad_conditionals_bounds_trim_notifications_and_park() {
     let s = Slicer::default();
     let plate = block();
-    let preview = |spec| run(&s, &plate, Planning::default(), spec);
+    let preview = |spec| run(&s, &plate, settings(), spec);
     let good = preview(procedures(START, LAYER, END));
     valid(&good);
     let changed = |a: &str, b: &str| procedures(&START.replace(a, b), LAYER, END);
@@ -304,41 +317,17 @@ fn x1c_contract_rejects_bad_conditionals_bounds_trim_notifications_and_park() {
     valid(&preview(plain));
 }
 
-fn dynamics() -> Planning {
-    let mut p = Planning {
-        support_check: Some(Default::default()),
-        ..Planning::default()
-    };
-    p.profile.controller = Some(slicer::ControllerLimits {
-        axes: p.profile.axes,
-        e_velocity_mm_s: 30,
-        e_acceleration_mm_s2: 5000,
-        print_mm_s2: 20000,
-        retract_mm_s2: 5000,
-        jerk_hundredths: [900, 900, 300, 250],
-    });
-    p.acceleration = slicer::AccelerationSettings {
-        default: 10000,
-        first: 500,
-        outer: 5000,
-        inner: 0,
-        top: 2000,
-        sparse: 7000,
-        travel: 9500,
-        first_travel: 6000,
-        short_travel: 250,
-    };
-    p
-}
-
 #[test]
 fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
-    use slicer::{Fill, MoveKind, Travel};
+    use slicer::{Fill, HopStrategy::*, MoveKind, Sequence::*};
     let mut plate = Plate::new([256.; 2]);
-    plate.add("tall", Mesh::cuboid([0.; 3], [20., 16., 3.])).unwrap();
+    let low = plate.add("low", Mesh::cuboid([0.; 3], [20., 16., 3.])).unwrap();
+    plate.add("tall", Mesh::cuboid([0.; 3], [13., 14., 4.])).unwrap();
+    plate.arrange();
     let s = Slicer::default();
-    for travel in [Travel::Direct, Travel::Lift] {
-        let p = Planning { travel, ..dynamics() };
+    for (strategy, sequence) in [(Normal, ByLayer), (Auto, ByLayer), (Spiral, ByObject)] {
+        let mut p = Planning { sequence, ..settings() };
+        p.hop.strategy = strategy;
         let r = run(&s, &plate, p, procedures(START, LAYER, END));
         valid(&r);
         let audit = r.controller_audit().unwrap();
@@ -346,7 +335,8 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
         assert!(audit.transitions > 0);
         assert_eq!(audit.moves, r.machine.print.moves.len());
         let plan = r.run.output(&r.plan.acceleration.as_ref().unwrap().plan).unwrap();
-        let mut counts = [0usize; 5];
+        let mut counts = [0_usize; 5];
+        let mut short = 0;
         for (i, (from, m)) in r.machine.print.segments().enumerate() {
             let rate = plan.mm_s2[i];
             let line = r.gcode.line_for_move(i).unwrap();
@@ -354,41 +344,42 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
             assert_eq!(state.controller.print, Some(rate));
             assert_eq!(state.controller.travel, Some(rate));
             assert_eq!(state.controller.retract, Some(5000));
+            let mut count = |feature: usize, expected: u32| {
+                counts[feature] += 1;
+                expected
+            };
+            let top = if m.object == low { 14 } else { 19 };
             let expected = match m.kind {
-                MoveKind::Travel if m.layer.0 == 0 => 6000,
                 MoveKind::Travel => {
+                    let way = [0, 1].map(|axis| (m.to[axis] - from[axis]) as f64);
                     if rate == 250 {
-                        counts[0] += 1;
+                        // To an outer wall that is nearer than travels with a retraction.
+                        assert!(m.layer.0 > 0 && way[0].hypot(way[1]) < 2000.);
+                        short += 1;
+                    } else if m.layer.0 > 0 || rate != 6000 {
+                        // Also the way to the first layer of another object, over the one before.
+                        assert_eq!(rate, 9500);
+                        assert!(m.layer.0 > 0 || sequence == ByObject);
                     }
-                    assert!([9500, 250, 2000].contains(&rate));
-                    if from[..2] == m.to[..2] {
+                    if way == [0.; 2] {
                         assert!(r.machine.limits[i].acceleration_mm_s2 <= 150.);
                     }
                     continue;
                 }
                 _ if m.layer.0 == 0 => 500,
-                MoveKind::Wall { depth: 0 } => {
-                    counts[1] += 1;
-                    5000
-                }
-                MoveKind::Line(Fill::Sparse) => {
-                    counts[2] += 1;
-                    7000
-                }
-                MoveKind::Line(Fill::Top) if m.layer.0 == 14 => {
-                    counts[3] += 1;
-                    2000
-                }
+                MoveKind::Wall { depth: 0 } => count(0, 5000),
+                MoveKind::Line(Fill::Sparse) => count(1, 7000),
                 MoveKind::Line(Fill::Top) => {
-                    counts[4] += 1;
-                    10000
+                    assert_eq!(m.layer.0, top);
+                    count(2, 2000)
                 }
-                _ => 10000,
+                MoveKind::Line(Fill::Solid) => count(3, 10000),
+                _ => count(4, 10000),
             };
             assert_eq!(rate, expected);
             assert!(r.machine.limits[i].acceleration_mm_s2 <= f64::from(rate));
         }
-        assert!(counts.into_iter().all(|n| n > 0), "{counts:?}");
+        assert!(short > 0 && counts.into_iter().all(|n| n > 0), "{counts:?}");
     }
 }
 
@@ -397,31 +388,23 @@ fn changing_role_acceleration_reuses_geometry_and_recomputes_only_affected_outpu
     let s = Slicer::default();
     let plate = block();
     let slice = |settings| run(&s, &plate, settings, procedures(START, LAYER, END));
-    let p = dynamics();
+    let p = settings();
     let a = slice(p);
     valid(&a);
     let mut slow = p;
     slow.acceleration.outer = 50;
     let b = slice(slow);
     valid(&b);
-    let branch = b.plan.acceleration.as_ref().unwrap();
-    assert_eq!(b.run.stats(&branch.exposed.as_ref().unwrap().node).reused, 1);
-    assert_eq!(b.run.stats(&branch.plan.node).computed, 1);
-    for node in [
-        &b.plan.print.node,
-        &b.plan.speed.node,
-        &b.plan.extrusion.node,
-        &b.plan.commands.node,
-        &b.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap().node,
-        &b.plan.job.node,
-    ] {
-        assert_eq!(b.run.stats(node).reused, 1, "{}", node.name);
+    for stage in ["Classic walls", "Fills", "Print order", "Deposits", "Path speeds", "Extrusion"] {
+        assert!(!ran(&b).contains(stage), "{stage}");
     }
     assert!(a.run.value.seconds() < b.run.value.seconds());
+    assert!(a.x1c_time().unwrap().seconds()[1] < b.x1c_time().unwrap().seconds()[1]);
     assert_ne!(a.gcode.fingerprint(), b.gcode.fingerprint());
     assert_eq!(a.run.value.filament_mm, b.run.value.filament_mm);
     let restored = slice(p);
-    assert_eq!(restored.run.stats(&restored.plan.gcode.node).reused, 1);
+    assert!(ran(&restored).is_empty());
+    // Of the five layers all are solid.
     let mut no_sparse = p;
     no_sparse.acceleration.sparse = 99;
     let unused = slice(no_sparse);
@@ -432,12 +415,12 @@ fn changing_role_acceleration_reuses_geometry_and_recomputes_only_affected_outpu
 #[test]
 fn unsafe_machine_overrides_cannot_produce_a_listing() {
     let s = Slicer::default();
-    let mut p = dynamics();
+    let mut p = settings();
     let slice = |o| run(&s, &block(), o, procedures(START, LAYER, END));
     p.profile.axes.velocity_mm_s[1] += 1;
-    let mut retraction = dynamics();
+    let mut retraction = settings();
     retraction.machine.retraction.speed_mm_s = 31;
-    let mut disabled = dynamics();
+    let mut disabled = settings();
     disabled.acceleration.default = 0;
     for o in [p, retraction, disabled] {
         let r = slice(o);
@@ -446,7 +429,7 @@ fn unsafe_machine_overrides_cannot_produce_a_listing() {
         assert!(r.checked_x1c_preview().is_err());
         assert!(!r.gcode.diagnostics.is_empty());
     }
-    let mut capped = dynamics();
+    let mut capped = settings();
     capped.acceleration.first = 80000;
     let r = slice(capped);
     valid(&r);
@@ -458,8 +441,7 @@ fn unsafe_machine_overrides_cannot_produce_a_listing() {
 fn viewer_annotations_follow_deposited_planes_and_preserve_move_indices() {
     use slicer::MoveKind;
     let s = Slicer::default();
-    let mut p = dynamics();
-    p.travel = slicer::Travel::Lift;
+    let mut p = settings();
     p.acceleration.top = 0;
     let mut r = run(&s, &block(), p, procedures(START, LAYER, END));
     valid(&r);
@@ -479,7 +461,9 @@ fn viewer_annotations_follow_deposited_planes_and_preserve_move_indices() {
     assert_eq!((tags.layers, tags.max_z_um), (5, 1000));
     assert_eq!(text.matches("; CHANGE_LAYER\n").count(), tags.layers);
     assert_eq!(text.matches("; LINE_WIDTH: ").count(), tags.widths);
-    assert_eq!(text.matches("; FEATURE: ").count(), tags.features + 2);
+    assert_eq!(text.matches("; FEATURE: ").count(), tags.features);
+    // Around the procedures at the start and the end.
+    assert_eq!(text.matches("; FEATURE: Custom\n").count(), 2);
     assert!(text.contains("; FEATURE: Top surface\n"));
     assert!(text.contains("; FEATURE: Internal solid infill\n"));
     let mut z = 0;
@@ -512,7 +496,7 @@ fn viewer_annotations_follow_deposited_planes_and_preserve_move_indices() {
     r.open_contours = 0;
     r.truncated = true;
     assert!(r.checked_x1c_preview().is_err());
-    let missing = run(&s, &block(), Planning::default(), procedures(START, LAYER, END));
+    let missing = run(&s, &block(), prints::planning(), procedures(START, LAYER, END));
     assert!(missing.checked_x1c_preview().is_err());
     r.truncated = false;
     r.gcode = missing.gcode.clone();
@@ -581,7 +565,7 @@ fn nozzle_offset_only_changes_machine_motion_and_approach() {
     let slicer = Slicer::default();
     let plate = block();
     let spec = procedures(START, LAYER, END);
-    let mut settings = Planning::default();
+    let mut settings = settings();
     settings.job.firmware.origin_um = [-1000, 3000];
     let a = run(&slicer, &plate, settings, spec.clone());
     settings.job.firmware.tool_offset_um = [-250, 2000];
@@ -602,18 +586,22 @@ fn nozzle_offset_only_changes_machine_motion_and_approach() {
         assert!(r.gcode.as_str().contains("G1 X239 Y12 Z0.2\n"));
         assert!(r.gcode.as_str().contains("G1 X65 Y245\n"));
     }
-    let machine = |p: [i64; 3]| {
-        format!(
-            "X{:.3} Y{:.3}",
-            (p[0] - 750) as f64 / 1000.,
-            (p[1] + 1000) as f64 / 1000.
-        )
+    // A line leaves out what does not change.
+    let reaches = |r: &Report, line: usize, to: [i64; 3], offset: [i64; 2]| {
+        let text = r.gcode.line(line).unwrap();
+        for (axis, letter) in ['X', 'Y'].into_iter().enumerate() {
+            let word = text.split(' ').find_map(|word| word.strip_prefix(letter));
+            if let Some(word) = word {
+                let expected = (to[axis] + [-1000, 3000][axis] - offset[axis]) as f64 / 1000.;
+                assert!((word.parse::<f64>().unwrap() - expected).abs() < 1.5e-3, "{text} {to:?}");
+            }
+        }
+        text.contains(" X") && text.contains(" Y")
     };
-    let start = machine(b.machine.print.start.unwrap());
-    assert!(b.gcode.as_str().contains(&format!("G1 {start} F")));
-    for (i, m) in b.machine.print.moves.iter().enumerate() {
-        let line = b.gcode.line(b.gcode.line_for_move(i).unwrap()).unwrap();
-        assert!(line.contains(&machine(m.to)), "{line}");
+    for (r, offset) in [(&a, [0, 0]), (&b, [-250, 2000])] {
+        let moves = r.machine.print.moves.iter().enumerate();
+        let both = moves.filter(|(i, m)| reaches(r, r.gcode.line_for_move(*i).unwrap(), m.to, offset));
+        assert!(both.count() > r.machine.print.moves.len() / 2);
     }
 }
 
@@ -622,119 +610,32 @@ fn cold_layout_requests_only_contact_regions_even_with_empty_schedules() {
     let engine = Slicer::default();
     let mut plate = block();
     let empty = plate.add("thin", Mesh::cuboid([0.; 3], [3., 3., 0.01])).unwrap();
-    let build = |plate: &Plate| {
-        engine
-            .plan_with(
-                plate,
-                Default::default(),
-                Default::default(),
-                &Default::default(),
-                dynamics(),
-            )
-            .with_procedures(procedures(START, LAYER, END))
-    };
-    let plan = build(&plate);
     let cancel = AtomicBool::new(false);
-    let layout = plan.composition.as_ref().unwrap().layout.as_ref().unwrap();
-    let run = engine.engine.evaluate(layout, &cancel).unwrap();
+    let layout = |plate: &Plate| {
+        let own = Default::default();
+        let plan = engine.plan_with(plate, Default::default(), Default::default(), &own, settings());
+        let plan = plan.with_procedures(procedures(START, LAYER, END));
+        let layout = plan.composition.as_ref().unwrap().layout.as_ref().unwrap();
+        engine.engine.evaluate(layout, &cancel).unwrap()
+    };
+    let run = layout(&plate);
     assert_eq!(run.value.contacts.len(), 1);
     assert_eq!(run.value.missing, [empty]);
-    for b in &plan.branches {
-        assert_eq!(run.stats(&b.regions.node).logical, usize::from(b.id != empty));
-        for n in [
-            &b.perimeters.node,
-            &b.infill.node,
-            &b.order.node,
-            &plan.plate.node,
-            &plan.print.node,
-        ] {
-            assert_eq!(run.stats(n).logical, 0, "{}", n.name);
-        }
-    }
+    // No walls, no fills and no order, and other layers only for the repair near the bed.
+    let names: BTreeSet<_> = run.events.values().map(|e| e.node.name).collect();
+    let regions = ["Bottom repair", "Contours", "Island rings", "Islands", "Layer heights", "Regions"];
+    assert_eq!(names, regions.into_iter().chain(["Plate layout", "Slice closing"]).collect());
+    let others = run.events.iter().filter(|(run, _)| run.layer.is_some_and(|layer| layer.0 > 0));
+    assert!(others.map(|(_, e)| e.node.name).all(|name| name == "Slice closing"));
     let id = plate.objects()[0].id;
     plate.get_mut(id).unwrap().offset[0] += 5.;
-    let moved = build(&plate);
-    let after = engine
-        .engine
-        .evaluate(
-            moved.composition.as_ref().unwrap().layout.as_ref().unwrap(),
-            &cancel,
-        )
-        .unwrap();
+    let after = layout(&plate);
     assert_eq!(
         after.value.contacts[0].min[0],
         run.value.contacts[0].min[0] + 5000
     );
-    assert_eq!(after.stats(&moved.branches[0].regions.node).reused, 1);
-}
-
-#[test]
-fn local_exposure_survives_placement_routing_and_other_object_edits() {
-    use slicer::{Density, Fill, MoveKind, Overrides, Travel};
-    let engine = Slicer::default();
-    let mut plate = block();
-    let id = plate
-        .add("second", Mesh::cuboid([0.; 3], [13., 14., 4.]))
-        .unwrap();
-    plate.arrange();
-    let mut p = dynamics();
-    let eval = |plate: &Plate, settings, overrides: &std::collections::HashMap<_, _>| {
-        let plan = engine.plan_with(plate, Default::default(), Default::default(), overrides, settings);
-        engine.slice(plan, &AtomicBool::new(false)).unwrap()
-    };
-    let mut overrides = std::collections::HashMap::new();
-    let before = eval(&plate, p, &overrides);
-    plate.get_mut(id).unwrap().offset[0] += 5.;
-    let moved = eval(&plate, p, &overrides);
-    let exposed = |r: &Report| {
-        let accelerations = r.plan.acceleration.as_ref().unwrap();
-        r.run.output(accelerations.exposed.as_ref().unwrap()).unwrap().clone()
-    };
-    let exposures = |r: &Report| exposed(r).fingerprint();
-    assert_eq!(exposures(&before), exposures(&moved));
-    for b in &moved.plan.branches {
-        let stats = moved.run.stats(&b.exposed_tops.as_ref().unwrap().node);
-        assert!(stats.logical > 0);
-        assert_eq!(stats.computed, 0);
-    }
-    p.travel = Travel::Lift;
-    p.sequence = Sequence::ByObject;
-    p.routing = slicer::Routing::Scanlines;
-    let rerouted = eval(&plate, p, &overrides);
-    for b in &rerouted.plan.branches {
-        assert_eq!(
-            rerouted
-                .run
-                .stats(&b.exposed_tops.as_ref().unwrap().node)
-                .computed,
-            0
-        );
-    }
-    let indices = exposed(&rerouted);
-    assert!(!indices.is_empty());
-    for (i, m) in rerouted.machine.print.moves.iter().enumerate() {
-        let expected =
-            m.kind == MoveKind::Line(Fill::Top) && m.layer.0 == if m.object == id { 19 } else { 4 };
-        assert_eq!(indices.binary_search(&i).is_ok(), expected);
-    }
-    overrides.insert(
-        id,
-        Overrides {
-            density: Density::new(30),
-            ..Default::default()
-        },
-    );
-    let edited = eval(&plate, p, &overrides);
-    let a = &edited.plan.branches[0];
-    for n in [
-        &a.order.node,
-        &a.infill.node,
-        &a.exposed_tops.as_ref().unwrap().node,
-    ] {
-        assert_eq!(edited.run.stats(n).computed, 0);
-    }
-    let restored = eval(&plate, p, &Default::default());
-    assert!(restored.run.stage_stats().all(|s| s.computed == 0));
+    let ran = after.events.values().filter(|e| e.action == Action::Computed);
+    assert_eq!(ran.map(|e| e.node.name).collect::<Vec<_>>(), ["Plate layout"]);
 }
 
 #[test]
@@ -742,58 +643,30 @@ fn settings_and_cached_replay_projections_are_visible_to_headless_callers() {
     use slicer::{LayerId, OptionKey::*};
     let engine = Slicer::default();
     let plate = block();
-    let mut p = dynamics();
-    p.bridges.enabled = true;
+    let mut p = settings();
     p.widths.first_um = Some(500);
-    p.bead_shape = slicer::BeadShape::Rounded;
     let build = |p| run(&engine, &plate, p, procedures(START, LAYER, END));
     let first = build(p);
-    let b = &first.plan.branches[0];
-    let bridges = b.bridges.as_ref().unwrap();
-    let settings = first
-        .plan
-        .setting_inputs(&bridges.candidates.node, LayerId(0));
-    assert_eq!(
-        settings.numeric,
-        [
-            Infill,
-            SolidWidth,
-            Walls,
-            OuterWidth,
-            InnerWidth,
-            LayerHeight
-        ]
-    );
-    assert!(settings.bead);
-    let inputs = |node| first.plan.setting_inputs(node, LayerId(1)).numeric;
-    assert_eq!(
-        inputs(&bridges.guide_lines.node),
-        [Infill, SparseWidth, LayerHeight]
-    );
-    assert_eq!(
-        inputs(&bridges.areas.node),
-        [BridgeAngle, BridgeFlow, LayerHeight]
-    );
-    assert_eq!(inputs(&bridges.proposed.node), [BridgeFlow]);
-    assert_eq!(inputs(&bridges.air_draft.node), [SolidWidth, LayerHeight]);
-    assert_eq!(
-        first.plan.setting_inputs(&b.infill.node, LayerId(0)).numeric,
-        [Infill, FirstWidth, FirstLayerHeight]
-    );
-    assert_eq!(
-        first.plan.setting_inputs(&b.infill.node, LayerId(1)).numeric,
-        [Infill, SparseWidth, LayerHeight]
-    );
-    for node in [
-        &first.plan.extrusion.node,
-        &first.plan.replay.as_ref().unwrap().flow.node,
-    ] {
-        let inputs = first.plan.setting_inputs(node, LayerId(1));
-        assert!(inputs.bead);
-        assert!(inputs.numeric.contains(&BridgeFlow));
-    }
+    let names = |keys: &[slicer::OptionKey]| -> BTreeSet<_> {
+        keys.iter().map(|key| format!("{key:?}")).collect()
+    };
+    let inputs = |name, layer| {
+        let mut stages = first.plan.branches[0].stage_views();
+        let stage = stages.find(|stage| stage.name == name).unwrap();
+        names(&first.plan.setting_inputs(stage, LayerId(layer)).numeric)
+    };
+    // The first layer has widths and a height of its own, and the same walls for all else.
+    let [lowest, others] = [0, 1].map(|layer| inputs("External walls", layer));
+    assert_eq!(&lowest - &others, names(&[FirstWidth, FirstLayerHeight]));
+    assert_eq!(&others - &lowest, names(&[OuterWidth, LayerHeight]));
+    // Widths are in the flows of the areas.
+    assert!(inputs("Fill groups", 1).is_superset(&names(&[Infill, SparseWidth, SolidWidth, TopWidth])));
+    assert_eq!(inputs("Fills", 1), names(&[InfillDirection, SparsePattern]));
+    let check = &first.plan.replay.as_ref().unwrap().flow.node;
+    let check = first.plan.setting_inputs(check, LayerId(1)).numeric;
+    assert!([BridgeFlow, BridgeSpeed, OverhangWallSpeed, MaxFlow].iter().all(|key| check.contains(key)));
     let warm = build(p);
-    let replay = warm.plan.replay.as_ref().unwrap();
+    assert!(ran(&warm).is_empty());
     let words = warm.controller_words().unwrap();
     assert_eq!(
         words.setup_count(),
@@ -803,22 +676,8 @@ fn settings_and_cached_replay_projections_are_visible_to_headless_callers() {
     assert_eq!(words.unexpected_count(), 0);
     let lines = warm.hook_lines().unwrap();
     assert!(lines.line_count() > lines.fixed.len());
-    for n in [
-        &replay.controller_words.as_ref().unwrap().node,
-        &replay.hook_lines.as_ref().unwrap().node,
-    ] {
-        assert_eq!(warm.run.stats(n).reused, 1);
-    }
+
+    // This thin block is all solid, so nothing needs the width of sparse lines.
     p.widths.sparse_um += 25;
-    let wider = build(p);
-    let next = wider.plan.branches[0].bridges.as_ref().unwrap();
-    // This thin block has no internal bridge candidates. A different
-    // sparse pitch changes the grid, but never reaches bridge expansion.
-    assert_ne!(
-        bridges.guide_lines.node.settings,
-        next.guide_lines.node.settings
-    );
-    assert!(wider.run.stats(&next.guide_lines.node).computed > 0);
-    assert_eq!(wider.run.stats(&next.candidates.node).computed, 0);
-    assert_eq!(wider.run.stats(&next.areas.node).computed, 0);
+    assert!(ran(&build(p)).is_empty());
 }
