@@ -498,18 +498,13 @@ pub struct Branch {
     pub footprint: LayerPort<Regions>,
     /// What makes it narrower.
     pub footprint_stage: Arc<Node>,
-    pub gap_paths: LayerPort<GapPaths>,
     pub walls: LayerPort<WallPaths>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
-    pub solid_paths: LayerPort<SolidPaths>,
     pub top_area: LayerPort<Regions>,
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
-    pub top_skin: LayerPort<SkinPaths>,
-    pub bottom_skin: LayerPort<SkinPaths>,
-    pub infill: LayerPort<SparsePaths>,
     pub support: SupportBranch,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
     pub order: LayerPort<LocalOrder>,
@@ -1381,5 +1376,4 @@ impl Report {
     pub fn event<T>(&self, port: &Port<T>) -> Option<&Event> {
         self.run.event(&port.node, None)
     }
-
 }
