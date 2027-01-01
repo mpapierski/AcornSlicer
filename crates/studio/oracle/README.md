@@ -186,7 +186,7 @@ Steps in execution order:
 | `fix_slicing_errors` | surfaces, lslices | |
 | `lslices` | expolygons | after `groupingVolumesForBrim()`, the final `lslices` |
 | `perimeters` | slices, perimeters, thin_fills, fill_surfaces, fill_expolygons, fill_no_overlap | end of `make_perimeters()` |
-| `detect_surfaces_type` | slices, fill_surfaces | after the substep of `prepare_infill()` with that name, |
+| `detect_surfaces_type` | slices, fill_surfaces | after the substep of `prepare_infill()` with that name |
 | `prepare_fill_surfaces`, `discover_vertical_shells`, `process_external_surfaces`, `discover_horizontal_shells`, `clip_fill_surfaces`, `bridge_over_infill`, `combine_adaptive_infill`, `combine_infill`, `discover_sub_top_surfaces` | fill_surfaces | likewise, in Studio's order |
 | `surface_fills` | surface_fill, floating_lower | `group_fills()` with all `SurfaceFillParams`; the lower areas given to floating shells |
 | `fills` | fills | end of `make_fills()` |

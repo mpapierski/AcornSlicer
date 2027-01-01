@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Runs each algorithm on the state that Studio had and compares the results with Studio's
-//! own. Reads a dump of `target/studio-oracle` from stdin:
+//! own. Reads a dump of `studio-oracle`, which `crates/studio/oracle` builds, from stdin:
 //! `zstd -dc dumps/benchy.jsonl.zst | parity benchy [step...]`
 //! `HEIGHT` is that of the model in millimetres, `PART` its STL file and `GCODE` the listing
 //! that `corpus.py dumps` wrote next to the dump. `VERTICAL_SHELL` is `partial` or `disabled` if

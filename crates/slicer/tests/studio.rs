@@ -1,4 +1,5 @@
-//! Plans whose paths come from Bambu Studio's own algorithms.
+//! Small parts and plates: what Bambu Studio wrote for them, and what single settings change. The
+//! modules in `studio` check the graph, the rule for the head, and by geometry whole parts.
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{

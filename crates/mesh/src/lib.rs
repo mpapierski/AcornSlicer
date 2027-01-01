@@ -1,7 +1,7 @@
 //! Mesh data, STL parsing and the build-plate scene.
 //!
-//! This crate is pure Rust with no dependencies so it can be reused from a
-//! wasm build or a headless slicer core.
+//! Pure Rust. It only needs our own ports of Studio's code in `studio`, and nothing of a GPU or
+//! a window, so that a headless program can use it, too.
 
 mod bounds;
 mod plate;
