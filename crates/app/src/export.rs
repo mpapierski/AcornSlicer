@@ -32,6 +32,7 @@ impl Slicer {
         let warning = match checked_file(report, self.slices.file.as_deref()) {
             Ok(file) => file.warning.clone(),
             Err(reason) => {
+                let reason = crate::inspector::in_words(report, &reason);
                 return panel.child(hint(format!("X1C export blocked · {reason}")).text_color(rgb(WARN)));
             }
         };

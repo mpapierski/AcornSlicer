@@ -2,6 +2,7 @@
 //! before it, and behind the runs that the one before it did not have.
 use super::outputs::{Output, Place, layers_of, node, outputs};
 use super::cards::setting_name;
+use super::sources::compares_all;
 use profiles::{OptionKey, PrintOptions};
 use slicer::{Address, Fingerprint, LayerId, Node, Report, SettingInputs, Switch};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -140,6 +141,7 @@ impl Trace<'_> {
         let node = nodes[&at.node];
         let layers = at.layer.map_or_else(|| vec![LayerId(0), LayerId(1)], |layer| vec![layer]);
         let read = layers.iter().fold(0, |all, &layer| all | bits(&report.setting_inputs(node, layer)));
+        let read = if compares_all(node) { u128::MAX } else { read };
         Some((node, self.edited & read))
     }
 }

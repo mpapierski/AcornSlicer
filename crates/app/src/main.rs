@@ -1275,14 +1275,14 @@ impl Slicer {
                         .flex()
                         .flex_col()
                         .child(self.render_settings(OptionGroup::Quality, cx))
+                        .child(self.render_settings(OptionGroup::Outlines, cx))
                         .child(self.render_settings(OptionGroup::Bridges, cx))
                         .into_any_element(),
                     ProcessTab::Planning => self.render_planning(cx).into_any_element(),
                     ProcessTab::Strength => self.render_settings(OptionGroup::Strength, cx).into_any_element(),
-                    t => div()
-                        .p_3()
-                        .child(hint(format!("{} settings are not available yet.", t.title())))
-                        .into_any_element(),
+                    ProcessTab::Support => {
+                        div().p_3().child(hint("There are no supports yet.")).into_any_element()
+                    }
                 })
         };
 

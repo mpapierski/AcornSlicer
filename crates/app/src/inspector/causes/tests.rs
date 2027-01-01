@@ -88,3 +88,37 @@ fn work_for_causes_follows_the_number_of_layers() {
     let (low, high) = (joins(8.), joins(32.));
     assert!(high < 5 * low, "{low} {high}");
 }
+
+/// The first check of a file compares the settings with those of the profile, and names none.
+#[test]
+fn the_check_of_the_profile_names_the_edited_setting() {
+    use OptionKey::*;
+    let path = std::path::Path::new("/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json");
+    if !path.is_file() {
+        return;
+    }
+    let mut registry = profiles::Registry::native();
+    registry.import_manifest(path).unwrap();
+    let printer = profiles::Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle");
+    let job = registry.job_for(&printer, None).unwrap();
+    let mut options = registry.resolve(&job).unwrap().options;
+    let mut plate = Plate::new(options.bed_size);
+    plate.add("part", Mesh::cuboid([0.; 3], [20., 20., 2.])).unwrap();
+    plate.arrange();
+    let engine = Slicer::default();
+    let slice = |job: &profiles::Job| {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let all = plate_archive::slice_preview(&engine, &registry, job, &plate, None, &Default::default(), &stop);
+        all.unwrap().report
+    };
+    let before = slice(&job);
+    let mut edited = job.clone();
+    Infill.set(&mut options, 30.);
+    edited.overrides.capture(Infill, &options);
+    let now = slice(&edited);
+    let gate = now.plan.export.as_ref().unwrap().gates.iter().find(|gate| gate.node.name == "X1C profile");
+    let gate = Output::Whole(&gate.unwrap().node);
+    let previous = super::super::history::Previous::capture(Some(&before), &now);
+    let told = previous.compare(&now, &now.plan.branches[0], gate, LayerId(0)).unwrap();
+    assert_eq!(told.reason.as_deref(), Some("Sparse infill"));
+}

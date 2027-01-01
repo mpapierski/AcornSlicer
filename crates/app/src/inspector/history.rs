@@ -5,6 +5,9 @@ use super::procedures;
 use slicer::{Branch, Fingerprint, LayerId, Report};
 use std::collections::{HashMap, HashSet};
 
+#[cfg(test)]
+mod tests;
+
 /// Keep only digests for comparison with the previous published preview.
 /// Instance ID and layer index survive rebuilding a plan. Runtime node IDs do not.
 #[derive(Default)]

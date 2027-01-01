@@ -11,6 +11,7 @@ pub enum OptionGroup {
     Lifecycle,
     Bed,
     Quality,
+    Outlines,
     Strength,
     Bridges,
     Filament,
@@ -33,6 +34,7 @@ impl OptionGroup {
             OptionGroup::Acceleration => "Acceleration and corners",
             OptionGroup::Clearance => "Sequential clearance",
             OptionGroup::Quality => "Layer heights and widths",
+            OptionGroup::Outlines => "Outlines and brims",
             OptionGroup::Strength => "Walls, skins and infill",
             OptionGroup::Bridges => "Bridges",
             OptionGroup::Filament => "Filament and flow",
@@ -332,8 +334,8 @@ impl OptionEditor for OptionKey {
             | Self::BrimGap
             | Self::RaftGap
             | Self::WallResolution
-            | Self::SeamGap
-            | Self::LineWidth
+            | Self::SeamGap => OptionGroup::Outlines,
+            Self::LineWidth
             | Self::OuterWidth
             | Self::InnerWidth
             | Self::SolidWidth

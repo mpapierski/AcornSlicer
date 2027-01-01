@@ -11,9 +11,9 @@ use slicer::{Action, Branch, Event, Fact, LayerId, Report, StageStats};
 use std::collections::BTreeMap;
 use viewport::Feature;
 
-const RAN: u32 = 0xffbd70;
-const JOINED: u32 = 0x91bcff;
-const CACHED: u32 = 0x65d79c;
+pub(super) const RAN: u32 = 0xffbd70;
+pub(super) const JOINED: u32 = 0x91bcff;
+pub(super) const CACHED: u32 = 0x65d79c;
 
 /// What happened to a run, with a colour for it.
 pub(super) fn outcome(event: &Event) -> (&'static str, u32) {
@@ -113,12 +113,16 @@ impl Card {
         self.fact(label, format!("X {:.3} Y {:.3} mm", x as f64 / 1000., y as f64 / 1000.))
     }
 
-    /// What is wrong, with the lines of the listing.
+    /// What is wrong, with the lines of the listing, and then what nobody can tell.
     fn issues(&mut self, issues: &[slicer::replay::Issue]) -> &mut Self {
-        self.count("Errors", issues.iter().map(|issue| issue.count).sum());
-        for issue in issues.iter().take(3) {
-            self.warning(format!("L{} · {} ×{}", issue.line + 1, issue.message, issue.count));
-        }
+        use slicer::replay::Severity::*;
+        let (errors, unknown): (Vec<_>, Vec<_>) = issues.iter().partition(|issue| issue.severity == Error);
+        self.count("Errors", errors.iter().map(|issue| issue.count).sum());
+        let line = |issue: &slicer::replay::Issue| {
+            format!("L{} · {} ×{}", issue.line + 1, issue.message, issue.count)
+        };
+        self.0.extend(errors.iter().take(3).map(|issue| Row::Warning(line(issue))));
+        self.0.extend(unknown.iter().take(3).map(|issue| Row::Hint(line(issue))));
         self
     }
 
@@ -167,7 +171,7 @@ pub(super) fn setting_name(key: profiles::OptionKey) -> String {
     let label = key.spec().label;
     let label = label.split(" (").next().unwrap_or(label);
     match key.group() {
-        Strength | Quality => label.to_owned(),
+        Strength | Quality | Outlines => label.to_owned(),
         group => format!("{}: {label}", group.title()),
     }
 }
@@ -254,7 +258,7 @@ fn origin(
             .fact("Computation", event.key.short())
             .fact("Output", event.output.short());
     } else if !matches!(output, Output::Feature(_, Feature::Footprint)) {
-        card.warning(without_run(r, b, layer));
+        card.hint(without_run(r, b, layer));
     }
     let digest = output.digest(r, layer);
     if matches!(output, Output::Feature(..) | Output::View(_)) {
@@ -299,9 +303,23 @@ fn width(card: &mut Card, widths: impl Iterator<Item = i64> + Clone) {
     }
 }
 
+/// The cards with the settings that lines are made by. The stage that puts all of them on the plate
+/// reads none.
+fn made_by(f: Feature) -> &'static [&'static str] {
+    match f {
+        Feature::Walls => &["Classic walls", "Print order"],
+        Feature::Gaps => &["Classic walls", "Fills", "Brims"],
+        _ if f.is_path() => &["Fill groups", "Fills", "Print order"],
+        _ => &[],
+    }
+}
+
 fn of_feature(card: &mut Card, r: &Report, b: &Branch, f: Feature, layer: LayerId) {
     use slicer::Fill;
     let part = placed(r, b);
+    if let [all @ .., last] = made_by(f) {
+        card.hint(format!("Its settings are those of {} and {last}.", all.join(", ")));
+    }
     match f {
         Feature::Walls => {
             let Some(walls) = part.walls.at(layer) else { return };
@@ -536,9 +554,11 @@ fn of_stage_by_key(card: &mut Card, r: &Report, b: &Branch, key: Selection, laye
                 .hint("A line has contact if it lies over one of the layer below. That says nothing about how well it sticks.");
         }
         Selection::Validation => {
-            card.count("Warnings", r.machine.validation.warnings.len());
+            let warnings = &r.machine.validation.warnings;
+            let notes = warnings.iter().filter(|warning| warning.kind.permits_export()).count();
+            card.count("Warnings", warnings.len() - notes).count("Notes", notes);
             if r.plan.planning.sequence == slicer::Sequence::ByObject && r.plan.branches.len() > 1 {
-                card.hint("Objects printed one by one need room for the head and the rods, by the rule of Bambu Studio. It looks at their outlines and heights, and not at paths. A path through a finished object is only a note.");
+                card.hint("Objects printed one by one need room for the head and the rods, by the rule of Bambu Studio. It looks at their outlines and heights, and not at paths. A way through a finished object is only a note, because Bambu Studio does not look for one.");
             }
         }
         Selection::Timing => {
@@ -773,10 +793,30 @@ fn of_listing(card: &mut Card, r: &Report, key: Selection) {
         }
         Selection::Gate(_) | Selection::Eligibility | Selection::ExportFile => match key.failure(r) {
             Some(issue) => {
-                card.warning(issue.to_owned());
+                card.warning(super::warnings::in_words(r, issue));
             }
             None => card.0.push(Row::Passed("Passed for this listing".into())),
         },
         _ => unreachable!("{key:?} has a card of its own"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slicer::replay::{Issue, Severity};
+
+    /// What the firmware makes of a command is unknown, which is no error.
+    #[test]
+    fn unknown_effects_do_not_count_as_errors() {
+        let issue = |severity, count| Issue { severity, line: 4, message: "M400".into(), count };
+        let mut card = Card::default();
+        card.issues(&[issue(Severity::Unknown, 7)]);
+        assert_eq!(card.value("Errors"), Some("0"));
+        assert!(matches!(&card.0[..], [_, Row::Hint(line)] if line == "L5 · M400 ×7"));
+        let mut card = Card::default();
+        card.issues(&[issue(Severity::Unknown, 7), issue(Severity::Error, 2)]);
+        assert_eq!(card.value("Errors"), Some("2"));
+        assert!(matches!(&card.0[..], [_, Row::Warning(_), Row::Hint(_)]));
     }
 }

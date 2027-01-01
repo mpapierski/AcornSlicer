@@ -266,9 +266,8 @@ impl Slicer {
                     hint(format!("Only to look at · {dialect:?} · generic startup and shutdown")).text_color(rgb(WARN))
                 },
             );
-        if r.truncated || r.open_contours > 0 || !r.machine.validation.warnings.is_empty() {
-            panel =
-                panel.child(hint("Check Slices for geometry or machine warnings.").text_color(rgb(WARN)));
+        if r.truncated || r.open_contours > 0 || super::warnings::any(r) {
+            panel = panel.child(hint("This print has warnings · see Slices").text_color(rgb(WARN)));
         }
         if !self.slices_current() {
             panel = panel.child(

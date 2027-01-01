@@ -393,10 +393,8 @@ impl Selection {
             HookSchedule => "Hook order".into(),
             PrinterCommands => "Printer lines".into(),
             Studio(i) => match b.studio_stages[i].name {
-                "Bridges over infill" => "Infill bridges",
-                "Bridge candidates" => "Bridge seeds",
-                "Surface visibility" => "Visibility",
-                "Seam candidates" => "Seam points",
+                // Too long for a card.
+                "Overhangs under travels" => "Travel overhangs",
                 name => name,
             }
             .into(),
@@ -444,7 +442,7 @@ impl Selection {
                 let ends = r.run.output(&r.plan.landings)?;
                 return (!ends.unsupported_moves.is_empty()).then_some("Check ends");
             }
-            Validation => return (!r.machine.validation.warnings.is_empty()).then_some("Warnings"),
+            Validation => return super::warnings::any(r).then_some("Warnings"),
             CheckTravel => r.transfer_audit().is_some_and(|c| !c.issues.is_empty()),
             CheckFlow => r.flow_audit().is_some_and(|c| !c.issues.is_empty()),
             CheckLimits => r.controller_audit().is_some_and(|c| !c.issues.is_empty()),
@@ -1027,6 +1025,33 @@ mod tests {
         assert!(told.text().contains("Studio deletes"), "{}", told.text());
         assert!(told.value("Previous output").unwrap().starts_with("Changed"));
         assert_ne!(told.value("Changed inputs"), Some("None"));
+    }
+
+    /// A card that only draws paths names cards that the plan has.
+    #[test]
+    fn cards_of_paths_say_where_their_settings_are() {
+        let r = combinations::sliced();
+        let b = &r.plan.branches[0];
+        let titles: Vec<_> = cards(&r, b, 0).filter_map(|key| Some(key.view(&r, b)?.name)).collect();
+        for f in Feature::ALL.into_iter().filter(|f| f.is_path()) {
+            let told = card(&r, b, Geometry(f), LayerId(1), None).text();
+            let line = told.lines().find_map(|line| line.strip_prefix("Its settings are those of ")).unwrap();
+            let names = line.trim_end_matches('.').replace(" and ", ", ");
+            assert!(names.split(", ").count() > 1, "{line}");
+            assert!(names.split(", ").all(|name| titles.contains(&name)), "{line}");
+        }
+    }
+
+    /// A label has a single line of a card.
+    #[test]
+    fn labels_are_short() {
+        let r = combinations::sliced();
+        for b in &r.plan.branches {
+            for key in cards(&r, b, 0) {
+                let (label, most) = (key.label(&r, b), if matches!(key, Studio(_)) { 20 } else { 16 });
+                assert!(label.chars().count() <= most, "{label}");
+            }
+        }
     }
 
     /// Every card tells something about every layer.

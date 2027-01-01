@@ -52,6 +52,11 @@ pub fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &L
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
+/// A print with all common stages.
+pub fn sliced() -> Report {
+    slice(&slicer::Slicer::default(), &bench(), &standard(), &Local::new())
+}
+
 /// What a feature is on a layer, or what nothing is.
 fn digest(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Fingerprint {
     Output::Feature(b, f).digest(r, id)
@@ -638,8 +643,8 @@ const WITHOUT_CARD: [(&str, &str); 7] = [
     ("Islands", "The outlines after Bottom repair, which Regions shows"),
     ("Leveling area", "Print facts shows it"),
     ("Outline for the print head", "Validation says which objects the head or the rods could hit"),
-    ("Speed", "The one after the slowdown. Motion shows what it makes of it"),
-    ("Peaks", "Motion and the colours of the paths show them"),
+    ("Speed", "The one after the slowdown. Cooled motion shows what it makes of it"),
+    ("Peaks", "Cooled motion and the colours of the paths show them"),
     ("Body replay", "The arcs of the listing as short lines, which the checks of the listing read"),
 ];
 
