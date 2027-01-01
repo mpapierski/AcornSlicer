@@ -72,6 +72,7 @@ impl crate::Report {
         }
         let tags = self.x1c_viewer_tags().ok_or("Missing X1C viewer metadata")?;
         PreviewEvidence {
+            refusal: self.machine.validation.refusal(&self.machine.print, |id| self.plan.name(id)),
             incomplete: self.truncated || self.open_contours > 0,
             moves: self.machine.print.moves.len(),
             layers: self.layer_times.len(),
@@ -84,7 +85,6 @@ impl crate::Report {
         .verify(
             &self.gcode,
             checks,
-            &self.machine.validation,
             tags,
             self.controller_audit().ok_or("Missing X1C motion checks")?,
             self.x1c_audit().ok_or("Missing X1C procedure checks")?,
@@ -94,11 +94,13 @@ impl crate::Report {
     }
 }
 
-use crate::replay::{Checks, ControllerAudit, FlowAudit, X1cAudit};
+use crate::replay::{Checks, ControllerAudit, FlowAudit, Severity, X1cAudit};
 use pipeline::Port;
 
 #[derive(Hash)]
 struct PreviewEvidence {
+    /// The first warning that a print would fail with.
+    refusal: Option<String>,
     incomplete: bool,
     moves: usize,
     layers: usize,
@@ -134,27 +136,24 @@ impl PreviewEvidence {
         &self,
         code: &Gcode,
         checks: &Checks,
-        validation: &crate::Validation,
         tags: &ViewerTags,
         limits: &ControllerAudit,
         procedures: &X1cAudit,
         flow: &FlowAudit,
     ) -> Result<()> {
-        if checks.blocked || checks.errors() != 0 || !code.diagnostics.is_empty() {
-            return Err("Cannot write an invalid X1C preview".into());
+        if checks.blocked || !code.diagnostics.is_empty() {
+            let why = code.diagnostics.first().map_or("It is empty", String::as_str);
+            return Err(format!("There is no G-code to check. {why}"));
+        }
+        // What is wrong with the object can be behind the errors in the listing.
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
         }
         if self.incomplete {
-            return Err("Incomplete contours".into());
+            return Err("The outlines of a layer are not closed, or there are too many layers".into());
         }
-        if let Some(first) = validation.warnings.iter().find(|w| !w.kind.permits_export()) {
-            let at = first
-                .first_layer
-                .map(|i| format!(" on layer {}", i.0 + 1))
-                .unwrap_or_default();
-            return Err(format!(
-                "Geometry warning {:?}{at} (count {})",
-                first.kind, first.occurrences
-            ));
+        if let Some(error) = checks.issues.iter().find(|issue| issue.severity == Severity::Error) {
+            return Err(format!("The check of the G-code found an error in line {}. {}", error.line + 1, error.message));
         }
         if tags.layers == 0
             || tags.layers != procedures.layers
@@ -187,12 +186,12 @@ type Pair<A, B> = (Artifact<A>, Artifact<B>);
 struct CheckPreview;
 impl Stage for CheckPreview {
     type Input = Pair<
-        Pair<Pair<Gcode, Checks>, Pair<crate::Validation, ViewerTags>>,
+        Pair<Pair<Gcode, Checks>, ViewerTags>,
         Pair<Pair<ControllerAudit, X1cAudit>, Pair<FlowAudit, PreviewEvidence>>,
     >;
     type Output = Result<()>;
     const NAME: &'static str = "Check preview";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "Complete contours, replay, geometry and motion coverage".into()
     }
@@ -200,8 +199,7 @@ impl Stage for CheckPreview {
         Ok(audits.1.1.verify(
             &listing.0.0,
             &listing.0.1,
-            &listing.1.0,
-            &listing.1.1,
+            &listing.1,
             &audits.0.0,
             &audits.0.1,
             &audits.1.0,
@@ -227,13 +225,18 @@ impl crate::Plan {
                 })
                 .collect(),
         );
+        let names: Vec<_> = self.branches.iter().map(|b| (b.id, b.name.clone())).collect();
+        let refusal = self.validation.zip(&self.print).derive("First warning", move |(validation, print)| {
+            validation.refusal(print, |id| names.iter().find(|(own, _)| *own == id).map(|(_, name)| &**name))
+        });
         let evidence = self
             .print
             .zip(&self.layer_times)
             .zip(&self.job.zip(&self.strands))
-            .zip(&contours)
-            .derive("Preview counts", |(facts, cuts)| PreviewEvidence {
-                incomplete: cuts.iter().any(|v| **v),
+            .zip(&contours.zip(&refusal))
+            .derive("Preview counts", |(facts, parts)| PreviewEvidence {
+                refusal: (*parts.1).clone(),
+                incomplete: parts.0.iter().any(|v| **v),
                 moves: facts.0.0.moves.len(),
                 layers: facts.0.1.len(),
                 commands: facts.1.0.body.steps.len(),
@@ -242,7 +245,7 @@ impl crate::Plan {
         Some(
             self.gcode
                 .zip(&r.check)
-                .zip(&self.validation.zip(tags))
+                .zip(tags)
                 .zip(
                     &r.controller
                         .as_ref()?

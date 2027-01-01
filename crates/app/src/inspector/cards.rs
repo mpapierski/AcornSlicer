@@ -797,7 +797,7 @@ fn of_listing(card: &mut Card, r: &Report, key: Selection) {
         }
         Selection::Gate(_) | Selection::Eligibility | Selection::ExportFile => match key.failure(r) {
             Some(issue) => {
-                card.warning(super::warnings::in_words(r, issue));
+                card.warning(issue.to_owned());
             }
             None => card.0.push(Row::Passed("Passed for this listing".into())),
         },

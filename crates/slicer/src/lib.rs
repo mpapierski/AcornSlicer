@@ -641,6 +641,7 @@ pub struct Plan {
     pub lifecycle: Port<Lifecycle>,
     pub job: Port<PrintJob>,
     pub landings: Port<LandingAudit>,
+    validating: validation::Validating,
     pub validation: Port<Validation>,
     /// How long the moves of this plan take. Not requested if the time is Studio's.
     pub timing: Port<Timing>,
@@ -1130,16 +1131,10 @@ impl Slicer {
         // An object alone has no others to hit.
         let one_by_one = validate.one_by_one();
         let models = if one_by_one { models } else { vec![] };
-        let outlines = validation::clearance::outlines(models);
-        let validation = print.zip(&landings).zip(&support.zip(&outlines)).then(validate);
-        let mut bed = vec![BedWidth, BedDepth, BuildHeight, ParkLift];
-        if one_by_one {
-            bed.extend([HeadRadius, GantryHeight]);
-        }
-        reads.bind(&validation.node, bed);
-        if branches.len() > 1 {
-            reads.switches(&validation.node, &[Switch::PrintSequence]);
-        }
+        let outlines = validation::clearance::outlines(models, &mut reads);
+        let input = print.zip(&landings).zip(&support.zip(&outlines));
+        let validating = validation::Validating { input, validate };
+        let validation = validating.checks(true, &mut reads);
 
         let timing = extrusion.zip(&kinematics).zip(&retraction).then(machine::EstimateTime);
         let estimate = machine::own_estimate(&timing, &filament);
@@ -1201,6 +1196,7 @@ impl Slicer {
             lifecycle,
             job,
             landings,
+            validating,
             validation,
             timing,
             estimate,

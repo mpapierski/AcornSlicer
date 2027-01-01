@@ -4,6 +4,7 @@ pub(crate) mod area;
 pub(crate) mod clearance;
 pub(crate) mod islands;
 mod landings;
+mod words;
 use crate::{MoveKind, Planning, Position, PrintPlan, Sequence, ToolheadClearance};
 pub use area::PrintArea;
 pub use islands::{IslandAudit, MeshAudit, SupportBranch, SupportSettings};
@@ -11,7 +12,7 @@ pub(crate) use landings::CheckLandings;
 pub use landings::LandingAudit;
 use clipper6::Polygon;
 use mesh::{ObjectId, Plate};
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -86,10 +87,46 @@ impl Bounds {
     }
 }
 
-#[derive(Hash)]
+/// What the checks look at.
+type Checked = (
+    Artifact<(Artifact<PrintPlan>, Artifact<LandingAudit>)>,
+    Artifact<(Artifact<Vec<Artifact<islands::Results>>>, Artifact<Vec<Artifact<Polygon>>>)>,
+);
+
+/// The checks of a plan. What happens after the print is known only with the scripts.
+pub(crate) struct Validating {
+    pub input: Port<Checked>,
+    pub validate: Validate,
+}
+
+impl Validating {
+    pub fn checks(&self, lifts: bool, reads: &mut crate::reads::Reads) -> Port<Validation> {
+        use crate::OptionKey::*;
+        let mut validate = self.validate.clone();
+        let mut keys = vec![BedWidth, BedDepth, BuildHeight];
+        if lifts {
+            keys.push(ParkLift);
+        } else {
+            validate.park_lift_um = 0;
+        }
+        if validate.one_by_one() {
+            keys.extend([HeadRadius, GantryHeight]);
+        }
+        let several = validate.objects.len() > 1;
+        let checks = self.input.then(validate);
+        reads.bind(&checks.node, keys);
+        if several {
+            reads.switches(&checks.node, &[crate::Switch::PrintSequence]);
+        }
+        checks
+    }
+}
+
+#[derive(Clone, Hash)]
 pub(crate) struct Validate {
     size: Position,
     area: PrintArea,
+    /// Zero if the scripts of the printer have a lift of their own, which the replay checks.
     park_lift_um: u32,
     objects: Vec<(ObjectId, Bounds)>,
     /// For several objects that are printed one after another.
@@ -136,10 +173,7 @@ impl Validate {
 }
 
 impl Stage for Validate {
-    type Input = (
-        Artifact<(Artifact<PrintPlan>, Artifact<LandingAudit>)>,
-        Artifact<(Artifact<Vec<Artifact<islands::Results>>>, Artifact<Vec<Artifact<Polygon>>>)>,
-    );
+    type Input = Checked;
     type Output = Validation;
     const NAME: &'static str = "Validation";
     const VERSION: u32 = 5;

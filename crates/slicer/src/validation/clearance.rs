@@ -32,7 +32,7 @@ impl Stage for Outline {
 }
 
 /// Where each object is, and how high, in the order in which they are printed.
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub(super) struct Rule {
     pub clearance: ToolheadClearance,
     objects: Vec<Object>,
@@ -133,8 +133,14 @@ pub(super) fn goes_through(outline: &[crate::Point], top: i64, from: Position, t
 }
 
 /// Only for objects that are printed one after another.
-pub(crate) fn outlines(meshes: Vec<Port<Source>>) -> Port<Vec<Artifact<Polygon>>> {
-    Port::gather(meshes.into_iter().map(|mesh| mesh.then(Outline)).collect())
+pub(crate) fn outlines(meshes: Vec<Port<Source>>, reads: &mut crate::reads::Reads) -> Port<Vec<Artifact<Polygon>>> {
+    let outlines = meshes.into_iter().map(|mesh| {
+        let outline = mesh.then(Outline);
+        // The setting decides whether the stage is there.
+        reads.switches(&outline.node, &[crate::Switch::PrintSequence]);
+        outline
+    });
+    Port::gather(outlines.collect())
 }
 
 #[cfg(test)]

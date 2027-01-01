@@ -14,7 +14,6 @@ mod sources;
 mod visits;
 mod warnings;
 use cards::{duration, run_of};
-pub(crate) use warnings::in_words;
 pub(super) use gcode::CodeInspector;
 pub(crate) use graph::Selection;
 pub(crate) use history::Previous;

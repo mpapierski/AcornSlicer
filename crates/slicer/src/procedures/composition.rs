@@ -392,6 +392,7 @@ impl Plan {
         let mapping = self.filament.select("Linear E", |f| &f.mapping);
         if policy == FirmwarePolicy::Generic {
             if self.composition.take().is_some() {
+                self.validation = self.validating.checks(true, &mut self.reads);
                 self.gcode = emit.plain(&self.job, &mapping, &mut self.reads);
                 self.estimate = machine::own_estimate(&self.timing, &self.filament);
             }
@@ -423,6 +424,11 @@ impl Plan {
                 }
             }
         }
+        // The last script lifts the nozzle as it needs to, in place of the plan. Its replay checks
+        // how high that is, if it knows the printer.
+        let known = self.procedures.as_ref().is_some_and(|p| p.x1c.is_some());
+        let lifts = !(known && kinds.contains(&MachineEnd));
+        self.validation = self.validating.checks(lifts, &mut self.reads);
         // Those that a printer can go without. Studio writes nothing for them then.
         let [before, time_lapse] = [BeforeLayerChange, TimeLapse].map(|kind| kinds.contains(&kind));
         let schedule = self.runs.zip(&self.written.marks).then(ScheduleCalls { before, time_lapse });

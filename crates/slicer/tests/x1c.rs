@@ -316,6 +316,56 @@ fn x1c_contract_rejects_bad_conditionals_bounds_trim_notifications_and_park() {
     valid(&preview(plain));
 }
 
+/// The last script of the printer knows how far the nozzle can still go up. Park lift is for
+/// printers without such a script.
+#[test]
+fn the_lift_at_the_end_is_that_of_the_script() {
+    use slicer::{OptionKey, WarningKind};
+    let (s, plate) = (Slicer::default(), block());
+    let mut options = settings();
+    options.profile.build_height_um = 1500;
+    assert!(options.job.lifecycle.park_lift_um > 500);
+    let parks = |r: &Report| {
+        let warnings = &r.machine.validation.warnings;
+        assert!(warnings.iter().all(|w| w.kind == WarningKind::ParkOutside), "{warnings:?}");
+        let reads = r.setting_inputs(&r.plan.validation.node, slicer::LayerId(0)).numeric;
+        assert_eq!(reads.contains(&OptionKey::ParkLift), !warnings.is_empty());
+        warnings.len()
+    };
+    let scripts = run(&s, &plate, options, procedures(START, LAYER, END));
+    valid(&scripts);
+    assert_eq!(parks(&scripts), 0);
+    // The check of the script stays.
+    let high = run(&s, &plate, options, procedures(START, LAYER, &END.replace("+ 0.5", "+ 1.5")));
+    assert!(high.x1c_audit().unwrap().issues.iter().any(|issue| issue.message.contains("lift clear")));
+    // Nobody looks at the script of another printer.
+    let mut unknown = procedures(START, LAYER, END);
+    unknown.x1c = None;
+    assert_eq!(parks(&run(&s, &plate, options, unknown)), 1);
+    // Without that script, and for a printer that has none, the nozzle goes up by Park lift.
+    let mut without = procedures(START, LAYER, END);
+    without.hooks.retain(|hook| &*hook.name != "machine_end_gcode");
+    assert_eq!(parks(&run(&s, &plate, options, without)), 1);
+    let mut generic = procedures(START, LAYER, END);
+    generic.policy = FirmwarePolicy::Generic;
+    assert_eq!(parks(&run(&s, &plate, options, generic)), 1);
+}
+
+/// The words of the window, for the reason and not for what follows from it.
+#[test]
+fn a_refused_plate_says_what_is_wrong_with_the_object() {
+    let refused = |size: [f32; 3]| {
+        let mut plate = Plate::new([256.; 2]);
+        plate.add("bar", Mesh::cuboid([0.; 3], size)).unwrap();
+        plate.arrange();
+        let r = run(&Slicer::default(), &plate, settings(), procedures(START, LAYER, END));
+        r.checked_x1c_preview().err()
+    };
+    assert_eq!(refused([20., 16., 1.]), None);
+    let why = refused([300., 16., 1.]).unwrap();
+    assert_eq!(why, "bar · larger than the printer in X, or outside of it. Move it, or make it smaller.");
+}
+
 #[test]
 fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
     use slicer::{Fill, HopStrategy::*, MoveKind, Sequence::*};

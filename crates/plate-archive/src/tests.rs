@@ -117,7 +117,8 @@ fn installed_export_rejects_floating_material_in_an_otherwise_grounded_object() 
         &AtomicBool::new(false),
     );
     let err = result.err().expect("floating island was exportable");
-    assert!(err.contains("DetachedIsland on layer 11"), "{err}");
+    let reason = "floating · paths begin in the air · layer 11. Nothing is below them, and there are no supports yet.";
+    assert_eq!(err, reason);
 }
 
 #[test]
@@ -577,7 +578,7 @@ fn installed_export_warns_of_bridges_that_end_in_the_air() {
     let kinds = kinds(&floating);
     assert!(kinds.contains(&slicer::WarningKind::UnsupportedBridge));
     assert!(kinds.contains(&slicer::WarningKind::DetachedIsland));
-    assert!(floating.file.err().unwrap().contains("DetachedIsland on layer 11"));
+    assert!(floating.file.err().unwrap().contains("paths begin in the air · layer 11"));
 }
 
 /// What is above the last path: nothing of the object, or something without room for a line.
@@ -608,7 +609,7 @@ fn installed_export_needs_paths_on_every_layer_with_something_to_print() {
     assert_eq!(line.report.layers.len(), 15);
     assert!(line.file.is_ok());
     let needle = slice(&column([[0., 0.], [0.1, 0.], [0., 0.1]]));
-    assert!(needle.file.err().unwrap().contains("MissingIsland on layer 16"));
+    assert!(needle.file.err().unwrap().contains("a region without a path · layer 16"));
 }
 
 /// Our own limits, each with a part that is a little below it and one that is a little above it, but
@@ -660,7 +661,7 @@ fn installed_export_has_a_limit_for_each_thing_over_air() {
     // Over a wide hole is a narrow one, whose walls have nothing below all around.
     let roof = |hole: f32| refusal(vec![frame(24., 12., [0., 3.]), frame(24., hole, [3., 4.])]);
     for (below, above, reason) in [
-        (shelf(2.9), shelf(3.1), "Geometry warning Cantilever on layer 16"),
+        (shelf(2.9), shelf(3.1), "part · lines go too far over air · layer 16. More than 3 mm"),
         (beam(14.2), beam(14.8), "Unsupported fill run of 14."),
         (roof(3.3), roof(3.6), "Unsupported wall run of 19."),
     ] {
