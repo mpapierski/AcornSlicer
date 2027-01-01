@@ -13,7 +13,6 @@ use std::hash::{Hash, Hasher};
 use ::studio::cooling::leaves_auxiliary_fan;
 
 mod controller;
-pub mod coverage;
 pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod body;
 mod flow;
