@@ -199,12 +199,6 @@ pub(crate) struct FeatureBuffers {
     pub segments: VertexChunks,
     pub ends: Vec<u32>,
 }
-pub(crate) struct Paths {
-    pub parts: Vec<PathPart>,
-    pub layers: usize,
-    pub dropped: usize,
-    pub motion: Option<Motion>,
-}
 
 pub(crate) struct Motion {
     pub strokes: Arc<VertexChunks>,
@@ -657,15 +651,11 @@ impl PathCache {
             } else {
                 None
             };
-        let paths = Paths {
+        Some(PreviewBuffers {
             motion,
             parts,
             layers,
             dropped: report.layers.len() - layers,
-        };
-        Some(PreviewBuffers {
-            paths: Some(paths),
-            ..Default::default()
         })
     }
 }

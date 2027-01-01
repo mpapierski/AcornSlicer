@@ -6,7 +6,7 @@ mod cases;
 
 use cases::{Random, dump};
 use mesh::studio::{Ring, cut_lines, make_loops, sort_by};
-use mesh::{MeshHeight, ObjectFrame, PlaneSide, slice_mesh_in_frame};
+use mesh::{ObjectFrame, slice_mesh};
 
 #[test]
 fn import_and_slicing_equal_studio() {
@@ -141,7 +141,7 @@ fn loops_keep_studios_order_starts_and_directions() {
     for (name, loops, open) in golden {
         let mesh = mesh::parse_stl(&cases[name]).unwrap();
         let shift = ObjectFrame::new(mesh.bounds().unwrap()).shift();
-        let cut = slice_mesh_in_frame(&mesh, 0., &[3.], PlaneSide::Below, MeshHeight::Centered);
+        let cut = slice_mesh(&mesh, 0., &[3.]);
         let local = |ring: &Ring| {
             ring.iter()
                 .map(|p| [p[0] - shift[0], p[1] - shift[1]])
@@ -152,7 +152,7 @@ fn loops_keep_studios_order_starts_and_directions() {
             loops,
             "{name}"
         );
-        let layer = &cut.sections.layers[0];
+        let layer = &cut.layers[0];
         assert_eq!(
             layer.iter().filter(|p| !p.closed).count(),
             open.len(),
@@ -161,16 +161,7 @@ fn loops_keep_studios_order_starts_and_directions() {
 
         let edges = mesh.surface().face_edge_ids();
         let vertices = ObjectFrame::new(mesh.bounds().unwrap()).transform(&mesh.surface(), 0.);
-        let lines = cut_lines(
-            &mesh.surface(),
-            &vertices,
-            &edges,
-            &[3.],
-            PlaneSide::Below,
-            |_| {},
-            || false,
-        )
-        .unwrap();
+        let lines = cut_lines(&mesh.surface(), &vertices, &edges, &[3.], |_| {});
         assert_eq!(make_loops(&lines[0]).open, open, "{name}");
     }
 }

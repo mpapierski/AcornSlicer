@@ -3,7 +3,7 @@
 use crate::{OrbitCamera, Picture};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use crate::preview::{LayerVertex, PreviewBuffers, PreviewMesh, vertex_buffer};
+use crate::preview::{PreviewBuffers, vertex_buffer};
 use mesh::{ObjectId, Plate};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ impl<'a> SceneView<'a> {
 pub enum ViewMode {
     /// Shaded meshes with the selection highlighted.
     Prepare,
-    /// Sliced layers instead of meshes.
+    /// Layers of strokes instead of meshes.
     Preview(PreviewView),
     /// Isolate one intermediate artifact at the layer slider's current height.
     Inspect(PreviewView, crate::Inspection),
@@ -54,11 +54,11 @@ pub enum ViewMode {
     },
 }
 
-/// Which slices to show in the Preview tab.
+/// Which layers to show in the Preview tab.
 #[derive(Clone, Copy)]
 pub struct PreviewView {
-    /// The generation passed to [`Renderer::upload_preview`]. Layers are only
-    /// drawn while it matches the uploaded one, so stale slices never show.
+    /// The generation passed to [`Renderer::set_preview`]. Layers are only
+    /// drawn while it matches the uploaded one, so stale ones never show.
     pub generation: u64,
     /// Layers `0..=top_layer` are drawn; `top_layer` is highlighted.
     pub top_layer: usize,
@@ -88,13 +88,12 @@ struct MeshVertex {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable, PartialEq)]
-pub(crate) struct FlatVertex {
-    pub position: [f32; 3],
-    pub color: [f32; 4],
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct FlatVertex {
+    position: [f32; 3],
+    color: [f32; 4],
 }
 
-/// GPU copy of a sliced plate: buffers plus per-layer offsets.
 struct GpuPreview {
     generation: u64,
     buffers: PreviewBuffers,
@@ -126,7 +125,6 @@ pub struct Renderer {
     color_format: wgpu::TextureFormat,
     sample_count: u32,
     mesh_pipeline: wgpu::RenderPipeline,
-    layer_pipeline: wgpu::RenderPipeline,
     path_pipeline: wgpu::RenderPipeline,
     motion_pipeline: wgpu::RenderPipeline,
     preview_uniforms: wgpu::Buffer,
@@ -207,7 +205,6 @@ impl Renderer {
         });
 
         let mesh_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
-        let layer_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Unorm8x4];
         let flat_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let multisample = wgpu::MultisampleState {
             count: sample_count,
@@ -278,16 +275,6 @@ impl Renderer {
             depth(true, Default::default()),
             None,
         );
-        let layer_pipeline = pipeline(
-            "layer pipeline",
-            &mesh_layout,
-            "vs_layer",
-            "fs_layer",
-            &[vertices::<LayerVertex>(&layer_attrs)],
-            wgpu::PrimitiveTopology::TriangleList,
-            depth(true, Default::default()),
-            None,
-        );
         let stroke = wgpu::VertexBufferLayout {
             array_stride: size_of::<crate::paths::Stroke>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -302,7 +289,7 @@ impl Renderer {
             "extrusion paths",
             &mesh_layout,
             "vs_path",
-            "fs_layer",
+            "fs_path",
             &[Some(stroke.clone())],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
@@ -312,13 +299,13 @@ impl Renderer {
             "ordered moves",
             &mesh_layout,
             "vs_motion",
-            "fs_layer",
+            "fs_path",
             &[Some(stroke), Some(metrics)],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
             None,
         );
-        // Slot 0: plain layers. Slot 1: the highlighted top layer.
+        // Slot 0: what was printed. Slot 1: the highlighted current move.
         let (preview_uniforms, preview_bind_group) =
             Self::create_object_buffer(device, &object_layout, object_stride, 2);
         // The bed surface is pushed back so objects resting on z=0 and the
@@ -355,7 +342,6 @@ impl Renderer {
             color_format,
             sample_count,
             mesh_pipeline,
-            layer_pipeline,
             path_pipeline,
             motion_pipeline,
             preview_uniforms,
@@ -441,11 +427,7 @@ impl Renderer {
             self.bed = Some(build_bed(device, plate.bed_size, area));
         }
 
-        let preview_count = self
-            .preview
-            .as_ref()
-            .and_then(|p| p.buffers.paths.as_ref())
-            .map_or(0, |p| p.parts.len());
+        let preview_count = self.preview.as_ref().map_or(0, |p| p.buffers.parts.len());
         let needed = plate.objects().len().max(preview_count).max(1);
         if needed > self.object_capacity {
             let capacity = needed.next_power_of_two();
@@ -487,26 +469,13 @@ impl Renderer {
         });
     }
 
-    /// Uploads a preview built by [`crate::build_preview`], replacing the
-    /// previous one (freed first), and frees the CPU copy of its vertices.
-    pub fn upload_preview(&mut self, device: &wgpu::Device, mesh: PreviewMesh, generation: u64) {
-        self.preview = None;
-        self.set_preview(mesh.upload(device), generation);
-    }
-
-    /// Shows a preview uploaded elsewhere (for example on a worker thread)
-    /// with [`PreviewMesh::upload`], replacing the previous one, which is
-    /// handed back to be freed wherever suits.
+    /// Shows a preview, which may come from a worker thread, and hands back the
+    /// previous one, to be freed wherever suits.
     pub fn set_preview(&mut self, buffers: PreviewBuffers, generation: u64) -> Option<PreviewBuffers> {
         self.preview.replace(GpuPreview { generation, buffers }).map(|p| p.buffers)
     }
 
-    /// Generation of the uploaded preview, if any.
-    pub fn preview_generation(&self) -> Option<u64> {
-        self.preview.as_ref().map(|p| p.generation)
-    }
-
-    /// Stops showing the slices, handing back their GPU copy to be freed
+    /// Stops showing the preview, handing back their GPU copy to be freed
     /// wherever suits.
     pub fn clear_preview(&mut self) -> Option<PreviewBuffers> {
         self.preview.take().map(|p| p.buffers)
@@ -555,10 +524,9 @@ impl Renderer {
             ViewMode::Prepare | ViewMode::Picture => None,
         };
         let picture = self.picture.as_ref().filter(|_| matches!(scene.mode, ViewMode::Picture));
-        let paths = preview.and_then(|(p, top)| p.paths.as_ref().map(|paths| (paths, top)));
         // A negative travel flag clips by layer in the shader. Object-major
         // schedules can return to layer zero anywhere in the move stream.
-        let ordered = match (scene.mode, paths) {
+        let ordered = match (scene.mode, preview) {
             (ViewMode::Playback { current, show_travel, color, .. }, Some((paths, top))) => {
                 paths.motion.as_ref().map(|m| {
                     (m, current.min(m.count as usize - 1) as u32, top, u8::from(show_travel) as f32, color)
@@ -569,16 +537,12 @@ impl Renderer {
             }
             _ => None,
         };
-        if ordered.is_some() || (matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none()) {
-            let (accent, layer, travel, channel) = match ordered {
-                Some((_, _, top, travel, color)) => ([1., 0.94, 0.22, 1.], top as f32, travel, color as u8 as f32),
-                None => ([1.0, 0.62, 0.15, 1.0], 0., 0., 0.),
-            };
+        if let Some((_, _, top, travel, color)) = ordered {
             for (slot, highlight) in [(0u64, 0.0f32), (1, 1.0)] {
                 let uniform = ObjectUniform {
                     offset: [0.0; 4],
-                    color: accent,
-                    params: [channel, highlight, layer, travel],
+                    color: [1., 0.94, 0.22, 1.],
+                    params: [color as u8 as f32, highlight, top as f32, travel],
                 };
                 queue.write_buffer(
                     &self.preview_uniforms,
@@ -615,7 +579,7 @@ impl Renderer {
                 .copy_from_slice(bytemuck::bytes_of(&uniform));
             draws.push((object.id, (slot as u64 * self.object_stride) as u32));
         }
-        if let Some((paths, top)) = paths {
+        if let Some((paths, top)) = preview {
             for (slot, part) in paths.parts.iter().enumerate() {
                 let uniform = ObjectUniform {
                     offset: [part.xy[0], part.xy[1], 0., 0.],
@@ -678,25 +642,6 @@ impl Renderer {
                 pass.draw(0..gpu.vertex_count, 0..1);
             }
 
-            // Preview: layers below the top one in their object's colour,
-            // the top layer highlighted.
-            if let Some((p, top)) = preview
-                && !p.walls.is_empty()
-            {
-                let below = p.ranges.wall_range(top);
-                pass.set_pipeline(&self.layer_pipeline);
-                pass.set_bind_group(1, &self.preview_bind_group, &[0]);
-                for (buffer, range) in p.walls.parts(0..below.start) {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(range, 0..1);
-                }
-                pass.set_bind_group(1, &self.preview_bind_group, &[self.object_stride as u32]);
-                for (buffer, range) in p.walls.parts(below) {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(range, 0..1);
-                }
-            }
-
             if let Some((motion, current, _, _, _)) = ordered {
                 pass.set_pipeline(&self.motion_pipeline);
                 let end = current.saturating_add(1).min(motion.count);
@@ -710,7 +655,7 @@ impl Renderer {
                         pass.draw(0..18, range);
                     }
                 }
-            } else if let Some((paths, top)) = paths {
+            } else if let Some((paths, top)) = preview {
                 pass.set_pipeline(&self.path_pipeline);
                 for (slot, part) in paths.parts.iter().enumerate() {
                     pass.set_bind_group(
@@ -759,21 +704,13 @@ impl Renderer {
             pass.set_pipeline(&self.line_pipeline);
             pass.set_vertex_buffer(0, bed.lines.slice(..));
             pass.draw(0..bed.line_count, 0..1);
-            if let Some((p, top)) = preview
-                && p.paths.is_none()
-            {
-                for (buffer, range) in p.lines.parts(p.ranges.line_range(top)) {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(range, 0..1);
-                }
-            }
         }
         queue.submit([encoder.finish()])
     }
 }
 
 /// A stable, pleasant colour per object.
-pub(crate) fn palette(id: ObjectId) -> [f32; 4] {
+fn palette(id: ObjectId) -> [f32; 4] {
     const COLORS: [[f32; 3]; 6] = [
         [0.36, 0.62, 0.86],
         [0.45, 0.74, 0.52],

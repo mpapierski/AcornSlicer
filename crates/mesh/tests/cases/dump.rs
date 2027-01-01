@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The output format of `oracle/main.cpp`, written by the port.
 use mesh::studio::{Line, StlFile, cut_lines, make_loops};
-use mesh::{Aabb, IndexedMesh, ObjectFrame, PlaneSide};
+use mesh::{Aabb, IndexedMesh, ObjectFrame};
 
 /// FNV-1a
 pub fn digest(bytes: &[u8]) -> u64 {
@@ -109,16 +109,7 @@ pub fn dump(stl: &[u8], planes: &[f32]) -> Vec<u8> {
     let vertices = frame.transform(&mesh, 0.);
     out.f32s(vertices.iter().copied().flatten().map(unsigned_zero));
     out.0.extend(b"LINE");
-    let lines = cut_lines(
-        &mesh,
-        &vertices,
-        &edges,
-        planes,
-        PlaneSide::Below,
-        |_| {},
-        || false,
-    )
-    .unwrap();
+    let lines = cut_lines(&mesh, &vertices, &edges, planes, |_| {});
     for layer in &lines {
         out.i32(layer.len());
         for &Line {

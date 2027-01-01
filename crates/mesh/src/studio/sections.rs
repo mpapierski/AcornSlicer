@@ -9,7 +9,7 @@
 //! between runs. The port always takes the order of the facets, which is what
 //! Studio does with one thread.
 use super::{IndexedMesh, sort_by};
-use crate::{PlaneSide, UNITS_PER_MM, Vec3};
+use crate::{UNITS_PER_MM, Vec3};
 use std::collections::HashMap;
 
 /// Points in 1e-5 mm ticks. The last point connects to the first.
@@ -136,36 +136,6 @@ fn slice_facet(
     (count == 2).then(|| Line::new(points[1], points[0]))
 }
 
-/// Our other tie policies, which Studio does not have, for planes that meet a
-/// vertex. It counts as above or below the plane, so each cut facet has
-/// exactly two cut edges and lines connect over edges alone. They may have no
-/// length.
-fn slice_facet_between(
-    z: f32,
-    vertices: [Vec3; 3],
-    ids: [i32; 3],
-    edge_ids: [i32; 3],
-    above: [bool; 3],
-) -> Option<Line> {
-    let crossing = |rising: bool| {
-        let k = (0..3).find(|&k| above[k] != rising && above[(k + 1) % 3] == rising)?;
-        let l = (k + 1) % 3;
-        let (a, b) = if ids[k] < ids[l] { (k, l) } else { (l, k) };
-        let (a, b) = (vertices[a], vertices[b]);
-        let t = position(z, a, b).clamp(0., 1.);
-        Some(if a[2] == z || b[2] == z {
-            let point = at_vertex(if a[2] == z { a } else { b }, NONE);
-            Crossing {
-                edge_id: edge_ids[k],
-                ..point
-            }
-        } else {
-            on_edge(a, b, t, edge_ids[k])
-        })
-    };
-    Some(Line::new(crossing(false)?, crossing(true)?))
-}
-
 /// `slice_make_lines`: the lines of each plane in the order of the facets.
 /// `vertices` are those of `mesh` in ticks and mm. The planes may come in any
 /// order. Calls `hit` for each facet that leaves a line with some length.
@@ -174,30 +144,13 @@ pub fn cut_lines(
     vertices: &[Vec3],
     edge_ids: &[[i32; 3]],
     planes: &[f32],
-    side: PlaneSide,
     mut hit: impl FnMut(usize),
-    cancelled: impl Fn() -> bool,
-) -> Option<Vec<Vec<Line>>> {
+) -> Vec<Vec<Line>> {
     let mut order: Vec<usize> = (0..planes.len()).collect();
     order.sort_by(|&a, &b| planes[a].total_cmp(&planes[b]));
     let heights: Vec<f32> = order.iter().map(|&i| planes[i]).collect();
-    let solid = (side == PlaneSide::Solid).then(|| upward_vertices(mesh, vertices));
-    let mut tied = vec![false; planes.len()];
-    if side != PlaneSide::Below {
-        for v in vertices {
-            let first = heights.partition_point(|&z| z < v[2]);
-            let met = heights[first..].iter().take_while(|&&z| z == v[2]);
-            order[first..]
-                .iter()
-                .zip(met)
-                .for_each(|(&plane, _)| tied[plane] = true);
-        }
-    }
     let mut lines = vec![Vec::new(); planes.len()];
     for (facet, (triangle, &edges)) in mesh.triangles.iter().zip(edge_ids).enumerate() {
-        if facet & 0xffff == 0 && cancelled() {
-            return None;
-        }
         let corners = triangle.map(|v| vertices[v as usize]);
         let ids = triangle.map(|v| v as i32);
         let zs = corners.map(|v| v[2]);
@@ -218,16 +171,7 @@ pub fn cut_lines(
             if z > max {
                 break;
             }
-            let line = if !tied[plane] {
-                slice_facet(z, corners, ids, edges, lowest)
-            } else {
-                let above = triangle.map(|v| {
-                    let height = vertices[v as usize][2];
-                    height > z || height == z && solid.as_ref().is_some_and(|s| s[v as usize])
-                });
-                slice_facet_between(z, corners, ids, edges, above)
-            };
-            if let Some(line) = line {
+            if let Some(line) = slice_facet(z, corners, ids, edges, lowest) {
                 if line.a != line.b {
                     hit(facet);
                 }
@@ -235,22 +179,7 @@ pub fn cut_lines(
             }
         }
     }
-    Some(lines)
-}
-
-/// Vertices of horizontal facets that face up.
-fn upward_vertices(mesh: &IndexedMesh, vertices: &[Vec3]) -> Vec<bool> {
-    let mut upward = vec![false; vertices.len()];
-    for t in &mesh.triangles {
-        let [a, b, c] = t.map(|v| vertices[v as usize]);
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if a[2] == b[2] && b[2] == c[2] && area > 0. {
-            for &v in t {
-                upward[v as usize] = true;
-            }
-        }
-    }
-    upward
+    lines
 }
 
 /// `IntersectionReference`

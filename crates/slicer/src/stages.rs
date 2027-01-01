@@ -348,11 +348,9 @@ impl Stage for Cut {
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
         // float endpoint is centred before scaling. Even a one-unit change
         // here can change a later Douglas–Peucker split at the shell edge.
-        let (side, height) = (mesh::PlaneSide::Below, mesh::MeshHeight::Centered);
-        let mesh::GridSections { sections, rings } =
-            mesh::slice_mesh_in_frame(mesh, 0. - bounds.min[2], &planes, side, height);
+        let sections = mesh::slice_mesh(mesh, 0. - bounds.min[2], &planes);
         let audit = sections.audit;
-        for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {
+        for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(sections.rings) {
             let mut contours = Vec::new();
             let mut offsets = CutDetails::default();
             // Open chains follow the loops and have no exact ring.
@@ -644,13 +642,7 @@ mod tests {
         let planes: Vec<f32> = (0..cuts.layers.len())
             .map(|i| ((400 * i + 200) as f64 / 2000.) as f32)
             .collect();
-        let exact = mesh::slice_mesh_in_frame(
-            &mesh,
-            0.,
-            &planes,
-            mesh::PlaneSide::Below,
-            mesh::MeshHeight::Centered,
-        );
+        let exact = mesh::slice_mesh(&mesh, 0., &planes);
         assert_eq!((cuts.layers.len(), exact.rings.len()), (15, 15));
         let mut dropped = 0;
         for (i, exact) in exact.rings.iter().enumerate() {

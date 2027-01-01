@@ -100,85 +100,6 @@ fn hidden_object_is_not_drawn() {
 }
 
 #[test]
-fn render_sliced_preview_to_png() {
-    use mesh::{SliceSettings, slice_plate};
-    use viewport::{PreviewView, ViewMode, build_preview, preview_vertex_budget};
-
-    let Ok(gpu) = Gpu::headless() else { return };
-    let mut plate = Plate::new([200.0, 200.0]);
-    let id = plate.add("cube", Mesh::cuboid([0.0; 3], [40.0; 3])).unwrap();
-    let sliced = slice_plate(&plate, &SliceSettings::default());
-    assert_eq!(sliced.layers.len(), 200);
-
-    let mut camera = OrbitCamera::for_bed(plate.bed_size);
-    camera.frame(&plate.get(id).unwrap().world_bounds());
-    camera.distance *= 1.6;
-    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
-    let mesh = build_preview(&sliced, preview_vertex_budget());
-    assert_eq!((mesh.layer_count(), mesh.dropped_layers()), (200, 0));
-    renderer.upload_preview(&gpu.device, mesh, 1);
-    assert_eq!(renderer.preview_generation(), Some(1));
-    let render = |renderer: &mut Renderer, top_layer: usize, generation: u64| {
-        let scene = SceneView {
-            plate: &plate,
-            area: None,
-            selected: None,
-            mode: ViewMode::Preview(PreviewView {
-                generation,
-                top_layer,
-            }),
-        };
-        render_offscreen(&gpu, renderer, &camera, scene, W, H).unwrap()
-    };
-
-    let full = render(&mut renderer, 199, 1);
-    let half = render(&mut renderer, 99, 1);
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-output");
-    write_png(&out.join("preview_full.png"), &full);
-    write_png(&out.join("preview_half.png"), &half);
-
-    // Full stack looks like the cube: the centre is covered.
-    let clear = CLEAR_COLOR.map(|c| (c * 255.0).round() as u8);
-    let is_bg = |p: [u8; 4]| (0..3).all(|i| p[i].abs_diff(clear[i]) <= 8);
-    assert!(!is_bg(pixel(&full, W / 2, H / 2)));
-
-    // Half the layers: the upper half of the cube is gone, so a large part
-    // of the image changes (to bed or background behind it).
-    let differs = |a: [u8; 4], b: [u8; 4]| (0..3).any(|i| a[i].abs_diff(b[i]) > 24);
-    let changed = (0..H)
-        .flat_map(|y| (0..W).map(move |x| (x, y)))
-        .filter(|&(x, y)| differs(pixel(&full, x, y), pixel(&half, x, y)))
-        .count();
-    assert!(changed > 10_000, "only {changed} pixels changed");
-    // Below the cut the walls are still drawn.
-    assert!(!is_bg(pixel(&half, W / 2, H / 2 + 120)));
-
-    // The top layer is drawn in the orange highlight.
-    let orange = (0..H)
-        .flat_map(|y| (0..W).map(move |x| (x, y)))
-        .map(|(x, y)| pixel(&half, x, y))
-        .filter(|p| p[0] > 150 && p[1] > 70 && p[2] < 90 && p[0] > p[2] + 80)
-        .count();
-    assert!(orange > 200, "highlighted layer not visible ({orange} px)");
-
-    // A generation that was never uploaded draws no layers at all: only the
-    // bed, which looks the same with the slices cleared.
-    // Uploading on another thread and handing the buffers over gives the
-    // same image.
-    let device = gpu.device.clone();
-    let built = build_preview(&sliced, usize::MAX);
-    let buffers = std::thread::spawn(move || built.upload(&device)).join().unwrap();
-    renderer.set_preview(buffers, 7);
-    assert_eq!(render(&mut renderer, 199, 7), full);
-
-    let stale = render(&mut renderer, 199, 2);
-    renderer.clear_preview();
-    let cleared = render(&mut renderer, 199, 7);
-    assert_eq!(stale, cleared);
-    assert_ne!(stale, full);
-}
-
-#[test]
 fn inspect_fdm_paths() {
     use std::sync::atomic::AtomicBool;
     use viewport::{ColorMode, Feature, Inspection, PathCache, PreviewView, ViewMode};
@@ -347,6 +268,14 @@ fn inspect_fdm_paths() {
         previous = all;
     }
     assert!(full == render(ViewMode::Preview(view)), "returning to Layers must restore the full preview");
+    let half = render(ViewMode::Preview(PreviewView { top_layer: top / 2, ..view }));
+    assert!(half != full && half != empty);
+    // A generation that was never set draws only the bed, as without a preview.
+    let stale = render(ViewMode::Preview(PreviewView { generation: 2, ..view }));
+    let _ = renderer.clear_preview();
+    let scene = SceneView { plate: &plate, area: None, selected: None, mode: ViewMode::Preview(view) };
+    let cleared = render_offscreen(&gpu, &mut renderer, &camera, scene, W, H).unwrap();
+    assert!(stale == cleared && stale != full);
     let too_small = cache.upload(&r, &gpu.device, 2, &cancel).unwrap();
     assert_eq!(too_small.layer_count(), 0);
     assert_eq!(too_small.move_count(), 0);

@@ -11,11 +11,7 @@ pub mod studio;
 
 pub use bounds::Aabb;
 pub use plate::{ObjectId, Plate, PlateObject};
-pub use slice::{
-    CheckedSections, Contour, GridSections, Layer, LayerSpan, MeshAudit, MeshHeight, OmittedPoint,
-    PlaneSide, Polyline, SliceSettings, SlicedPlate, slice_mesh, slice_mesh_checked,
-    slice_mesh_in_frame, slice_mesh_on, slice_plate, slice_plate_with,
-};
+pub use slice::{LayerSpan, MeshAudit, OmittedPoint, Polyline, Sections, SliceSettings, slice_mesh};
 pub use stl::{StlError, parse_stl, write_binary_stl};
 pub use studio::{IndexedMesh, ObjectFrame};
 

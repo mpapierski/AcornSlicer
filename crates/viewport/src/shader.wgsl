@@ -58,32 +58,17 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     return vec4<f32>(rgb, 1.0);
 }
 
-struct LayerOut {
+struct PathOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
-    // 0 at the layer's bottom edge, 1 at its top.
+    // 0 at one edge of a face of the bead, 1 at the other.
     @location(3) v: f32,
 };
 
-@vertex
-fn vs_layer(
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec4<f32>,
-    @location(2) color: vec4<f32>,
-) -> LayerOut {
-    var out: LayerOut;
-    out.clip = frame.view_proj * vec4<f32>(position, 1.0);
-    out.world = position;
-    out.normal = normal.xyz;
-    out.color = color.rgb;
-    out.v = normal.w;
-    return out;
-}
-
 @fragment
-fn fs_layer(in: LayerOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_path(in: PathOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
     if (!front) {
         n = -n;
@@ -147,7 +132,7 @@ fn vs_path(
     @location(0) ends: vec4<f32>,
     @location(1) info: vec4<f32>,
     @location(2) color: vec4<f32>,
-) -> LayerOut {
+) -> PathOut {
     return stroke(vertex, ends, info, color, vec4<f32>(0.0));
 }
 
@@ -158,11 +143,11 @@ fn vs_motion(
     @location(1) info: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) metrics: vec4<f32>,
-) -> LayerOut {
+) -> PathOut {
     return stroke(vertex, ends, info, color, metrics);
 }
 
-fn stroke(vertex: u32, ends: vec4<f32>, info: vec4<f32>, color: vec4<f32>, metrics: vec4<f32>) -> LayerOut {
+fn stroke(vertex: u32, ends: vec4<f32>, info: vec4<f32>, color: vec4<f32>, metrics: vec4<f32>) -> PathOut {
     let dir = (ends.zw - ends.xy) / max(length(ends.zw - ends.xy), 0.000001);
     let cross_dir = vec2<f32>(dir.y, -dir.x);
     let quad = vertex / 6u;
@@ -179,7 +164,7 @@ fn stroke(vertex: u32, ends: vec4<f32>, info: vec4<f32>, color: vec4<f32>, metri
     let extension = select(0.0, radius, color.a > 0.75);
     let xy = end + cross_dir * (side * radius) + dir * select(-extension, extension, last);
     let z = select(info.x, info.y, is_top || upper);
-    var out: LayerOut;
+    var out: PathOut;
     out.world = vec3<f32>(xy + object.offset.xy, z);
     if (travel) {
         // Lift and descent are vertical. Give them two crossed faces.

@@ -1,16 +1,14 @@
-//! Planar slicing: cuts meshes into horizontal layers of contours.
+//! Cuts a mesh at horizontal planes.
 //!
-//! Each layer is cut at its mid height. The mesh import, its repair and the
-//! chaining of the cuts into loops are ports of Bambu Studio, see `studio`.
-//! This module projects those loops to millimetres and keeps the points that
-//! the projection leaves out.
+//! The import of a mesh, its repair and the chaining of the cuts into loops
+//! are ports of Bambu Studio, see `studio`. This module projects those loops
+//! to millimetres and keeps the points that the projection leaves out.
 //!
 //! Outer boundaries come out counter-clockwise seen from above (+Z) and holes
 //! clockwise, provided the mesh is consistently wound with outward normals.
 
 use crate::studio::{ObjectFrame, Ring, Section, cut_lines, make_loops};
-use crate::{IndexedMesh, Mesh, ObjectId, Plate, UNITS_PER_MM, Vec3};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::{Aabb, Mesh, UNITS_PER_MM};
 
 /// Settings that control how the plate is cut into layers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,39 +32,6 @@ impl SliceSettings {
     pub const MIN_LAYER_HEIGHT: f32 = 0.01;
     /// No more layers than this are generated: 2 m of print at 0.01 mm.
     pub const MAX_LAYERS: usize = 200_000;
-
-    /// Layer spans covering `0..max_z`. The last layer may end above `max_z`.
-    /// Empty for a non-finite or non-positive `max_z`; at most
-    /// [`Self::MAX_LAYERS`] long.
-    pub fn layers(&self, max_z: f32) -> Vec<LayerSpan> {
-        let h = self.layer_height.max(Self::MIN_LAYER_HEIGHT) as f64;
-        let first = self.first_layer_height.max(Self::MIN_LAYER_HEIGHT) as f64;
-        let max_z = max_z as f64;
-        if !max_z.is_finite() || max_z <= 1e-9 {
-            return Vec::new();
-        }
-        // An upper bound on the layers after the first; the loop below
-        // decides exactly where to stop.
-        let more = ((max_z - first) / h).ceil() + 1.0;
-        let more = more.clamp(0.0, (Self::MAX_LAYERS - 1) as f64) as usize;
-        let mut spans = Vec::with_capacity(more + 1);
-        spans.push(LayerSpan {
-            bottom: 0.0,
-            top: first as f32,
-        });
-        // Tops are computed from the index, not accumulated, so they do not drift.
-        for i in 1..=more {
-            let bottom = first + h * (i - 1) as f64;
-            if bottom >= max_z - 1e-6 {
-                break;
-            }
-            spans.push(LayerSpan {
-                bottom: bottom as f32,
-                top: (first + h * i as f64) as f32,
-            });
-        }
-        spans
-    }
 }
 
 /// The vertical extent of one layer.
@@ -76,176 +41,11 @@ pub struct LayerSpan {
     pub top: f32,
 }
 
-impl LayerSpan {
-    pub fn height(&self) -> f32 {
-        self.top - self.bottom
-    }
-
-    /// Height of the cutting plane: the middle of the layer.
-    pub fn slice_z(&self) -> f32 {
-        (self.bottom + self.top) * 0.5
-    }
-}
-
-/// A polyline in the layer's plane, world XY in mm.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Contour {
-    pub object: ObjectId,
-    pub points: Vec<[f32; 2]>,
-    /// False when the mesh is not watertight and the loop could not be closed.
-    pub closed: bool,
-}
-
-impl Contour {
-    /// Shoelace area: positive for counter-clockwise (outer) loops, negative
-    /// for clockwise (hole) loops. Zero for open contours.
-    pub fn signed_area(&self) -> f32 {
-        if !self.closed {
-            return 0.0;
-        }
-        signed_area(&self.points) as f32
-    }
-
-    pub fn is_hole(&self) -> bool {
-        self.closed && self.signed_area() < 0.0
-    }
-
-    /// Number of straight segments, including the closing one.
-    pub fn segment_count(&self) -> usize {
-        match self.points.len() {
-            0 | 1 => 0,
-            n if self.closed => n,
-            n => n - 1,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Layer {
-    pub index: usize,
-    pub span: LayerSpan,
-    pub contours: Vec<Contour>,
-}
-
-/// The whole plate cut into layers.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SlicedPlate {
-    pub settings: SliceSettings,
-    pub layers: Vec<Layer>,
-    /// Contours that could not be closed (holes or bad edges in a mesh).
-    pub open_contours: usize,
-    /// The plate is taller than [`SliceSettings::MAX_LAYERS`] layers (or has
-    /// no finite height); layers above that were not sliced.
-    pub truncated: bool,
-}
-
-impl SlicedPlate {
-    pub fn is_empty(&self) -> bool {
-        self.layers.is_empty()
-    }
-
-    pub fn contour_count(&self) -> usize {
-        self.layers.iter().map(|l| l.contours.len()).sum()
-    }
-
-    pub fn segment_count(&self) -> usize {
-        self.layers
-            .iter()
-            .flat_map(|l| &l.contours)
-            .map(Contour::segment_count)
-            .sum()
-    }
-}
-
-/// Slices every visible object on the plate. Layers above the tallest
-/// object's last contour are dropped.
-pub fn slice_plate(plate: &Plate, settings: &SliceSettings) -> SlicedPlate {
-    slice_plate_with(plate, settings, &AtomicBool::new(false)).expect("never cancelled")
-}
-
-/// Like [`slice_plate`], but gives up and returns `None` soon after `cancel`
-/// is set, so a background job whose result is no longer wanted stops early.
-pub fn slice_plate_with(plate: &Plate, settings: &SliceSettings, cancel: &AtomicBool) -> Option<SlicedPlate> {
-    let Some(bounds) = plate.visible_bounds() else {
-        return Some(SlicedPlate {
-            settings: *settings,
-            ..Default::default()
-        });
-    };
-    let max_z = bounds.max[2];
-    let spans = settings.layers(max_z);
-    let truncated = !max_z.is_finite() || spans.last().is_some_and(|s| s.top < max_z - 1e-6);
-    let planes: Vec<f32> = spans.iter().map(LayerSpan::slice_z).collect();
-    let mut layers: Vec<Layer> = spans
-        .iter()
-        .enumerate()
-        .map(|(index, &span)| Layer {
-            index,
-            span,
-            contours: Vec::new(),
-        })
-        .collect();
-    let mut open_contours = 0;
-    for object in plate.objects().iter().filter(|o| o.visible) {
-        let surface = object.mesh.surface();
-        let offset = object.translation();
-        let sections = sections(&surface, offset[2], &planes, PlaneSide::Above, None, cancel)?;
-        for (layer, section) in layers.iter_mut().zip(&sections.planes) {
-            for p in native(section, &sections.frame, offset) {
-                open_contours += usize::from(!p.closed);
-                layer.contours.push(Contour {
-                    object: object.id,
-                    points: p.points,
-                    closed: p.closed,
-                });
-            }
-        }
-    }
-    while layers.last().is_some_and(|l| l.contours.is_empty()) {
-        layers.pop();
-    }
-    Some(SlicedPlate {
-        settings: *settings,
-        layers,
-        open_contours,
-        truncated,
-    })
-}
-
 /// A chained cut through a mesh.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Polyline {
     pub points: Vec<[f32; 2]>,
     pub closed: bool,
-}
-
-/// Cuts a triangle soup (three positions per triangle, counter-clockwise
-/// around the outward normal) translated by `offset` at each height in
-/// `planes`. Returns one list of polylines per plane, in the same order.
-///
-/// The soup is imported like an STL file: Studio's repair connects it, turns
-/// facets that disagree with their neighbours and turns the whole mesh if its
-/// volume is negative. Triangles with non-finite coordinates are ignored.
-pub fn slice_mesh(positions: &[Vec3], offset: Vec3, planes: &[f32]) -> Vec<Vec<Polyline>> {
-    slice_mesh_on(positions, offset, planes, PlaneSide::Above)
-}
-
-/// Which side of an exactly coplanar surface to sample. Non-coincident
-/// intersections use identical coordinates under all policies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum PlaneSide {
-    #[default]
-    Above,
-    /// Studio's rule: a facet owns its highest vertex or edge, not its lowest.
-    Below,
-    /// Keep upward-facing horizontal surfaces and downward-facing ones
-    /// on the cutting plane. Other ties use Above.
-    Solid,
-}
-
-/// Like `slice_mesh`, with explicit ownership of vertices on the plane.
-pub fn slice_mesh_on(positions: &[Vec3], offset: Vec3, planes: &[f32], side: PlaneSide) -> Vec<Vec<Polyline>> {
-    slice_mesh_checked(positions, offset, planes, side).0
 }
 
 /// Connectivity of the repaired surface used for sectioning, and how much
@@ -260,35 +60,6 @@ pub struct MeshAudit {
     pub invalid_faces: usize,
 }
 
-/// Collect actual intersections while the repaired mesh is still available.
-/// This also catches missing horizontal caps invisible in the sections.
-pub fn slice_mesh_checked(
-    positions: &[Vec3],
-    offset: Vec3,
-    planes: &[f32],
-    side: PlaneSide,
-) -> (Vec<Vec<Polyline>>, MeshAudit) {
-    let surface = IndexedMesh::import(positions);
-    let sections =
-        sections(&surface, offset[2], planes, side, None, &AtomicBool::new(false)).expect("never cancelled");
-    let layers = sections.planes.iter().map(|s| native(s, &sections.frame, offset)).collect();
-    let invalid_faces = invalid_faces(positions);
-    (
-        layers,
-        MeshAudit {
-            invalid_faces,
-            ..sections.audit
-        },
-    )
-}
-
-fn invalid_faces(positions: &[Vec3]) -> usize {
-    positions
-        .chunks(3)
-        .filter(|t| t.len() != 3 || !t.iter().flatten().all(|v| v.is_finite()))
-        .count()
-}
-
 /// A point left out of a simplified polyline. Insert it before this index
 /// (the length denotes the closing edge).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -297,144 +68,82 @@ pub struct OmittedPoint {
     pub point: [f32; 2],
 }
 
-/// Per-plane sections with the original intersections of each closed loop.
-pub struct CheckedSections {
+/// A mesh cut at some planes, in their order.
+pub struct Sections {
     /// Closed loops first, in Studio's order, then the chains left open. A
     /// loop starts at its first retained point and may be degenerate.
     pub layers: Vec<Vec<Polyline>>,
+    /// The points that each of them leaves out. Open chains have none.
     pub omitted: Vec<Vec<Vec<OmittedPoint>>>,
-    pub audit: MeshAudit,
-}
-
-/// Sections with the exact loops they were projected from.
-pub struct GridSections {
-    pub sections: CheckedSections,
     /// Studio's loops in ticks of the mesh's own XY, with kept and omitted
     /// points interleaved. Open chains have none.
     pub rings: Vec<Vec<Ring>>,
+    pub audit: MeshAudit,
 }
 
-/// How the heights of a mesh reach the plate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MeshHeight {
-    /// Add the object's offset to every vertex.
-    Direct,
-    /// Studio's centring of the volume and drop onto the bed, each rounded
-    /// to single precision.
-    Centered,
-}
-
-/// Studio's loops of an object that stands `rise` mm above its own frame,
-/// cut at plate heights. XY stays in the mesh's own coordinates.
-pub fn slice_mesh_in_frame(
-    mesh: &Mesh,
-    rise: f32,
-    planes: &[f32],
-    side: PlaneSide,
-    height: MeshHeight,
-) -> GridSections {
-    let lift = (height == MeshHeight::Centered).then(|| {
-        // Zero for an object on the bed.
-        mesh.bounds().map_or(0., |b| f64::from(rise) + f64::from(b.min[2]))
-    });
-    let sections = sections(&mesh.surface(), rise, planes, side, lift, &AtomicBool::new(false))
-        .expect("never cancelled");
-    let shift = sections.frame.shift();
-    let mut out = GridSections {
-        sections: CheckedSections {
-            layers: Vec::with_capacity(planes.len()),
-            omitted: Vec::with_capacity(planes.len()),
-            audit: MeshAudit {
-                invalid_faces: invalid_faces(&mesh.positions),
-                ..sections.audit
-            },
-        },
+/// The sections of an object that stands `rise` mm above its own frame at
+/// heights above the plate. XY stays in the mesh's own coordinates.
+///
+/// Meshes built in memory are imported like an STL file: Studio's repair
+/// connects them, turns facets that disagree with their neighbours and turns
+/// the whole mesh if its volume is negative.
+pub fn slice_mesh(mesh: &Mesh, rise: f32, planes: &[f32]) -> Sections {
+    let surface = mesh.surface();
+    let bounds = Aabb::from_points(surface.vertices.iter().copied()).unwrap_or(Aabb::new([0.; 3], [0.; 3]));
+    let frame = ObjectFrame::new(bounds);
+    // Studio centres the volume and drops it onto the bed, each rounded to
+    // single precision. Zero for an object on the bed.
+    let lift = mesh.bounds().map_or(0., |b| f64::from(rise) + f64::from(b.min[2]));
+    let vertices = frame.transform(&surface, lift);
+    let (stats, parts) = surface.stats();
+    let mut sampled = vec![false; stats.parts];
+    let hit = |facet: usize| sampled[parts[facet] as usize] = true;
+    let lines = cut_lines(&surface, &vertices, &surface.face_edge_ids(), planes, hit);
+    let shift = frame.shift();
+    let mut out = Sections {
+        layers: Vec::with_capacity(planes.len()),
+        omitted: Vec::with_capacity(planes.len()),
         rings: Vec::with_capacity(planes.len()),
+        audit: MeshAudit {
+            shells: stats.parts,
+            unbalanced_edges: stats.unbalanced_edges,
+            unsliced_shells: sampled.iter().filter(|&&s| !s).count(),
+            invalid_faces: invalid_faces(&mesh.positions),
+        },
     };
-    for Section { loops, open } in sections.planes {
+    for lines in lines {
+        let Section { loops, open } = make_loops(&lines);
         let (mut layer, mut omitted) = (Vec::new(), Vec::new());
         for ring in &loops {
-            let (polyline, extra) = project(ring, true, shift, [0.; 3]);
+            let (polyline, extra) = project(ring, true, shift);
             layer.push(polyline);
             omitted.push(extra);
         }
         for chain in &open {
-            let (polyline, _) = project(chain, false, shift, [0.; 3]);
+            let (polyline, _) = project(chain, false, shift);
             layer.push(polyline);
             omitted.push(Vec::new());
         }
-        out.sections.layers.push(layer);
-        out.sections.omitted.push(omitted);
+        out.layers.push(layer);
+        out.omitted.push(omitted);
         let restore = |ring: Ring| ring.into_iter().map(|p| [p[0] + shift[0], p[1] + shift[1]]).collect();
         out.rings.push(loops.into_iter().map(restore).collect());
     }
     out
 }
 
-/// The loops of every plane before any polygon operation, in `frame`.
-struct Sections {
-    planes: Vec<Section>,
-    frame: ObjectFrame,
-    audit: MeshAudit,
+fn invalid_faces(positions: &[crate::Vec3]) -> usize {
+    positions
+        .chunks(3)
+        .filter(|t| t.len() != 3 || !t.iter().flatten().all(|v| v.is_finite()))
+        .count()
 }
 
-/// `lift` selects Studio's vertex heights. Without it, `rise` is added.
-fn sections(
-    mesh: &IndexedMesh,
-    rise: f32,
-    planes: &[f32],
-    side: PlaneSide,
-    lift: Option<f64>,
-    cancel: &AtomicBool,
-) -> Option<Sections> {
-    let bounds = crate::Aabb::from_points(mesh.vertices.iter().copied()).unwrap_or(crate::Aabb::new([0.; 3], [0.; 3]));
-    let frame = ObjectFrame::new(bounds);
-    let vertices = match lift {
-        Some(lift) => frame.transform(mesh, lift),
-        None => frame.transform_xy(mesh, rise),
-    };
-    let cancelled = || cancel.load(Ordering::Relaxed);
-    if cancelled() {
-        return None;
-    }
-    let (stats, parts) = mesh.stats();
-    let mut sampled = vec![false; stats.parts];
-    let edges = mesh.face_edge_ids();
-    let hit = |facet: usize| sampled[parts[facet] as usize] = true;
-    let lines = cut_lines(mesh, &vertices, &edges, planes, side, hit, cancelled)?;
-    let planes = lines
-        .into_iter()
-        .map(|lines| (!cancelled()).then(|| make_loops(&lines)))
-        .collect::<Option<_>>()?;
-    Some(Sections {
-        planes,
-        frame,
-        audit: MeshAudit {
-            shells: stats.parts,
-            unbalanced_edges: stats.unbalanced_edges,
-            unsliced_shells: sampled.iter().filter(|&&s| !s).count(),
-            invalid_faces: 0,
-        },
-    })
-}
-
-/// Plate polylines without the loops that enclose nothing. A loop can touch
-/// itself, so a signed area of zero is not enough to tell.
-fn native(section: &Section, frame: &ObjectFrame, offset: Vec3) -> Vec<Polyline> {
-    let project = |ring: &Ring, closed| project(ring, closed, frame.shift(), offset).0;
-    let loops = section.loops.iter().map(|ring| project(ring, true)).filter(|p| p.points.len() >= 3);
-    let open = section.open.iter().map(|chain| project(chain, false));
-    loops.chain(open.filter(|p| p.points.len() >= 2)).collect()
-}
-
-/// Millimetres in the frame of `offset`, without the points that lie on the
-/// line through their neighbours up to rounding.
-fn project(ring: &[[i64; 2]], closed: bool, shift: [i64; 2], offset: Vec3) -> (Polyline, Vec<OmittedPoint>) {
+/// Millimetres in the mesh's own XY, without the points that lie on the line
+/// through their neighbours up to rounding.
+fn project(ring: &[[i64; 2]], closed: bool, shift: [i64; 2]) -> (Polyline, Vec<OmittedPoint>) {
     let mm = |p: [i64; 2]| -> [f32; 2] {
-        std::array::from_fn(|i| {
-            let ticks = (p[i] + shift[i]) as f64;
-            (ticks / f64::from(UNITS_PER_MM.get()) + f64::from(offset[i])) as f32
-        })
+        std::array::from_fn(|i| ((p[i] + shift[i]) as f64 / f64::from(UNITS_PER_MM.get())) as f32)
     };
     let mut points = Vec::new();
     let mut omitted = Vec::new();
@@ -550,24 +259,32 @@ fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (dx * dx + dy * dy).sqrt()
 }
 
-fn signed_area<T: Copy + Into<f64>>(points: &[[T; 2]]) -> f64 {
-    let n = points.len();
-    let mut twice = 0.0f64;
-    for i in 0..n {
-        let [x0, y0] = points[i].map(Into::into);
-        let [x1, y1] = points[(i + 1) % n].map(Into::into);
-        twice += x0 * y1 - x1 * y0;
-    }
-    twice * 0.5
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mesh;
+    use crate::Vec3;
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps
+    }
+
+    /// The outlines of a mesh at each plane, without those that enclose nothing.
+    fn sections(positions: &[Vec3], planes: &[f32]) -> Vec<Vec<Polyline>> {
+        let mesh = Mesh { positions: positions.to_vec(), ..Mesh::new() };
+        let mut layers = slice_mesh(&mesh, 0., planes).layers;
+        layers.iter_mut().for_each(|l| l.retain(|p| p.points.len() >= if p.closed { 3 } else { 2 }));
+        layers
+    }
+
+    fn signed_area(points: &[[f32; 2]]) -> f64 {
+        let n = points.len();
+        let mut twice = 0.0f64;
+        for i in 0..n {
+            let [x0, y0] = points[i].map(f64::from);
+            let [x1, y1] = points[(i + 1) % n].map(f64::from);
+            twice += x0 * y1 - x1 * y0;
+        }
+        twice * 0.5
     }
 
     /// A closed ring (thick-walled tube) with `n` sides, centred on the origin.
@@ -635,7 +352,7 @@ mod tests {
             119.9,
         ];
         let expected = n as f64 / 2.0 * 3600.0 * (std::f64::consts::TAU / n as f64).sin();
-        for (plane, cut) in planes.iter().zip(slice_mesh(&m.positions, [0.0; 3], &planes)) {
+        for (plane, cut) in planes.iter().zip(sections(&m.positions, &planes)) {
             assert_eq!(cut.len(), 1, "z={plane}: {} loops", cut.len());
             let p = &cut[0];
             assert!(p.closed, "z={plane}");
@@ -652,7 +369,7 @@ mod tests {
         let other = Mesh::cuboid([10.0, 10.0, 0.0], [20.0, 20.0, 10.0]);
         m.positions.extend_from_slice(&other.positions);
         m.normals.extend_from_slice(&other.normals);
-        for cut in slice_mesh(&m.positions, [0.0; 3], &[2.5, 5.0]) {
+        for cut in sections(&m.positions, &[2.5, 5.0]) {
             assert_eq!(cut.len(), 2, "{cut:?}");
             for p in &cut {
                 assert!(p.closed, "{p:?}");
@@ -681,41 +398,12 @@ mod tests {
         let mut nan = cube.clone();
         nan.positions.extend([[f32::NAN; 3], [-f32::NAN; 3], [f32::NAN; 3]]);
         for (name, m) in [("dup", dup), ("flipped", flipped), ("inside out", inside_out), ("nan", nan)] {
-            let cut = &slice_mesh(&m.positions, [0.0; 3], &[5.0])[0];
+            let cut = &sections(&m.positions, &[5.0])[0];
             assert_eq!(cut.len(), 1, "{name}: {cut:?}");
             assert!(cut[0].closed, "{name}: {cut:?}");
             assert_eq!(cut[0].points.len(), 4, "{name}: {cut:?}");
             assert!(approx(signed_area(&cut[0].points) as f32, 100.0, 1e-3), "{name}: {cut:?}");
         }
-    }
-
-    #[test]
-    fn layer_count_is_bounded() {
-        let s = SliceSettings::default();
-        assert!(s.layers(f32::INFINITY).is_empty());
-        assert!(s.layers(f32::NAN).is_empty());
-        assert_eq!(s.layers(1e30).len(), SliceSettings::MAX_LAYERS);
-        assert_eq!(s.layers(f32::MAX).len(), SliceSettings::MAX_LAYERS);
-
-        // A plate taller than the limit is sliced up to the limit and flagged.
-        let mut plate = Plate::new([100.0, 100.0]);
-        plate.add("tower", Mesh::cuboid([0.0; 3], [5.0, 5.0, 50_000.0])).unwrap();
-        let sliced = slice_plate(&plate, &s);
-        assert!(sliced.truncated);
-        assert_eq!(sliced.layers.len(), SliceSettings::MAX_LAYERS);
-        plate.add("cube", Mesh::cuboid([0.0; 3], [5.0; 3])).unwrap();
-        plate.set_visible(ObjectId(1), false);
-        assert!(!slice_plate(&plate, &s).truncated);
-    }
-
-    #[test]
-    fn cancelled_slicing_returns_none() {
-        let mut plate = Plate::new([100.0, 100.0]);
-        plate.add("cube", Mesh::cuboid([0.0; 3], [10.0; 3])).unwrap();
-        let cancel = AtomicBool::new(true);
-        assert!(slice_plate_with(&plate, &SliceSettings::default(), &cancel).is_none());
-        cancel.store(false, Ordering::Relaxed);
-        assert!(slice_plate_with(&plate, &SliceSettings::default(), &cancel).is_some());
     }
 
     /// Triangles of `meshes` in one soup, with triangle `flip` (if any) of
@@ -753,7 +441,7 @@ mod tests {
         }
         for (order, sign) in [([&column, &slab], -1.0), ([&slab, &column], 1.0)] {
             let positions: Vec<Vec3> = order.iter().flat_map(|m| m.positions.iter().copied()).collect();
-            let cuts = slice_mesh(&positions, [0.0; 3], &[1.0, 50.0]);
+            let cuts = sections(&positions, &[1.0, 50.0]);
             assert_eq!(areas(&cuts[0]), [sign * 10_000.0]);
             assert_eq!(areas(&cuts[1]), [sign * 100.0]);
         }
@@ -773,7 +461,7 @@ mod tests {
             for (seed, expected) in expected.into_iter().enumerate() {
                 // Side triangles are 4..12; flip a different one each time.
                 let positions = soup(&[unit.clone(), other.clone()], Some(4 + seed % 8), seed as u64);
-                let cut = &slice_mesh(&positions, [0.0; 3], &[5.0])[0];
+                let cut = &sections(&positions, &[5.0])[0];
                 assert!(cut.iter().all(|p| p.closed), "seed {seed}: {cut:?}");
                 assert_eq!(areas(cut), expected, "seed {seed}");
             }
@@ -793,7 +481,7 @@ mod tests {
             }
             positions.extend(t);
         }
-        for cut in slice_mesh(&positions, [0.0; 3], &[1.0, 2.5]) {
+        for cut in sections(&positions, &[1.0, 2.5]) {
             let mut areas: Vec<f64> = cut.iter().map(|p| signed_area(&p.points)).collect();
             areas.sort_by(f64::total_cmp);
             assert_eq!(areas.len(), 2, "{cut:?}");
@@ -812,7 +500,7 @@ mod tests {
         let small = Mesh::cuboid([5.0, 5.0, 0.0], [10.0, 10.0, 10.0]);
         for seed in 0..40 {
             let positions = soup(&[small.clone(), big.clone()], Some(4 + seed as usize % 8), seed);
-            let cut = &slice_mesh(&positions, [0.0; 3], &[5.0])[0];
+            let cut = &sections(&positions, &[5.0])[0];
             let mut areas: Vec<f32> = cut.iter().map(|p| signed_area(&p.points) as f32).collect();
             areas.sort_by(f32::total_cmp);
             let small = if [1, 34].contains(&seed) { -25.0 } else { 25.0 };
@@ -830,7 +518,7 @@ mod tests {
             tri.swap(0, 1);
         }
         m.positions.drain(2 * 3..3 * 3); // one top triangle missing
-        let cut = &slice_mesh(&m.positions, [0.0; 3], &[5.0])[0];
+        let cut = &sections(&m.positions, &[5.0])[0];
         assert_eq!(cut.len(), 1);
         assert!(approx(signed_area(&cut[0].points) as f32, 100.0, 1e-3), "{cut:?}");
     }
@@ -848,7 +536,7 @@ mod tests {
             }
         }
         let positions: Vec<Vec3> = column.positions.iter().chain(&slab.positions).chain(&patches).copied().collect();
-        let cuts = slice_mesh(&positions, [0.0; 3], &[1.0, 50.0]);
+        let cuts = sections(&positions, &[1.0, 50.0]);
         assert_eq!(areas(&cuts[0]), [-10_000.0]);
         assert_eq!(areas(&cuts[1]), [-100.0]);
     }
@@ -860,7 +548,7 @@ mod tests {
         // then drop the first outer-wall triangle.
         m.positions.swap(162 * 3, 162 * 3 + 1);
         m.positions.drain(..3);
-        let cut = &slice_mesh(&m.positions, [0.0; 3], &[2.0])[0];
+        let cut = &sections(&m.positions, &[2.0])[0];
         assert!(cut.iter().all(|p| p.closed), "{cut:?}");
         let poly = |r: f32| 24.0 * r * r * (std::f32::consts::TAU / 48.0).sin();
         // The crack is narrower than 2 mm. A straight line closes it.
@@ -911,7 +599,7 @@ mod tests {
         flipped[last].swap(1, 2);
         for (name, t) in [("two openings", missing), ("two flipped", flipped)] {
             let positions: Vec<Vec3> = t.iter().flatten().copied().collect();
-            let cuts = slice_mesh(&positions, [0.0; 3], &[1.0, 50.0]);
+            let cuts = sections(&positions, &[1.0, 50.0]);
             assert_eq!(areas(&cuts[0]), [10_000.0], "{name}");
             assert_eq!(areas(&cuts[1]), [100.0], "{name}");
         }
@@ -925,7 +613,7 @@ mod tests {
         for t in &mut bar.positions.as_chunks_mut::<3>().0[4..8] {
             t.swap(0, 1);
         }
-        let cut = &slice_mesh(&bar.positions, [0.0; 3], &[5.0])[0];
+        let cut = &sections(&bar.positions, &[5.0])[0];
         assert_eq!(areas(cut), [1000.0]);
 
         let outer = Mesh::cuboid([0.0; 3], [20.0, 20.0, 10.0]);
@@ -936,7 +624,7 @@ mod tests {
                 t.swap(0, 1);
             }
         }
-        let cut = &slice_mesh(&[outer.positions, hole.positions].concat(), [0.0; 3], &[5.0])[0];
+        let cut = &sections(&[outer.positions, hole.positions].concat(), &[5.0])[0];
         assert_eq!(areas(cut), [-100.0, 400.0]);
     }
 
@@ -952,13 +640,13 @@ mod tests {
         // Two cubes side by side, one inside out. Studio only looks at the
         // volume of the whole mesh.
         let pair = [cube([0.0; 3], [10.0; 3], false), cube([20.0, 0.0, 0.0], [30.0, 10.0, 10.0], true)].concat();
-        assert_eq!(areas(&slice_mesh(&pair, [0.0; 3], &[5.0])[0]), [-100.0, 100.0]);
+        assert_eq!(areas(&sections(&pair, &[5.0])[0]), [-100.0, 100.0]);
         // A hollow cube: the void's shell faces inward and must stay a hole,
         // also when the whole mesh is inside out.
         for inside_out in [false, true] {
             let hollow =
                 [cube([0.0; 3], [20.0; 3], inside_out), cube([5.0; 3], [15.0; 3], !inside_out)].concat();
-            assert_eq!(areas(&slice_mesh(&hollow, [0.0; 3], &[10.0])[0]), [-100.0, 400.0], "{inside_out}");
+            assert_eq!(areas(&sections(&hollow, &[10.0])[0]), [-100.0, 400.0], "{inside_out}");
         }
     }
 
@@ -974,7 +662,7 @@ mod tests {
             ..Mesh::new()
         };
         for (seed, area) in [1000.0, 500.0, 500.0, 1000.0].into_iter().enumerate() {
-            let cut = &slice_mesh(&soup(std::slice::from_ref(&doubled), None, seed as u64), [0.0; 3], &[5.0])[0];
+            let cut = &sections(&soup(std::slice::from_ref(&doubled), None, seed as u64), &[5.0])[0];
             assert_eq!(areas(cut), [area], "seed {seed}");
         }
         // Two cubes sharing a face, each with its own copy of it (the same
@@ -985,7 +673,7 @@ mod tests {
         b.positions[30..36].as_chunks_mut::<3>().0.iter_mut().for_each(|t| t.swap(0, 1));
         let expected: [&[f32]; 6] = [&[200.0], &[100.0; 2], &[200.0], &[200.0], &[200.0], &[-100.0, 100.0]];
         for (seed, expected) in expected.into_iter().enumerate() {
-            let cut = &slice_mesh(&soup(&[a.clone(), b.clone()], None, seed as u64), [0.0; 3], &[5.0])[0];
+            let cut = &sections(&soup(&[a.clone(), b.clone()], None, seed as u64), &[5.0])[0];
             assert_eq!(areas(cut), expected, "seed {seed}: {cut:?}");
         }
     }
@@ -1026,7 +714,7 @@ mod tests {
 
     fn cut_areas(t: &[[Vec3; 3]], z: f32) -> Vec<f32> {
         let positions: Vec<Vec3> = t.iter().flatten().copied().collect();
-        areas(&slice_mesh(&positions, [0.0; 3], &[z])[0])
+        areas(&sections(&positions, &[z])[0])
     }
 
     #[test]
@@ -1242,7 +930,7 @@ mod tests {
         assert_eq!(cut_areas(&[cube.clone(), cube.clone(), cube.clone()].concat(), 5.0), [100.0; 3]);
         let side: Vec<_> = cube.iter().filter(|t| t.iter().all(|p| p[0] == 0.0)).copied().collect();
         for extra in [[side.clone(), side.clone()].concat(), [side.clone(), turned(&side)].concat()] {
-            let cut = slice_mesh(&[cube.clone(), extra].concat().concat(), [0.0; 3], &[5.0]);
+            let cut = sections(&[cube.clone(), extra].concat().concat(), &[5.0]);
             assert!(cut[0].iter().all(|p| p.closed), "{cut:?}");
             assert_eq!(areas(&cut[0]), [100.0]);
         }
@@ -1265,7 +953,7 @@ mod tests {
         let b = grid_box([10.0, 0.0, 0.0], [20.0, 10.0, 10.0], 1);
         let lid: Vec<_> = a.iter().filter(|t| t.iter().all(|p| p[2] == 10.0)).copied().collect();
         let t = [a, b, turned(&lid)].concat();
-        let cut = slice_mesh(&t.concat(), [0.0; 3], &[5.0, 9.9]);
+        let cut = sections(&t.concat(), &[5.0, 9.9]);
         for layer in &cut {
             assert!(layer.iter().all(|p| p.closed), "{cut:?}");
             assert_eq!(areas(layer), [100.0, 100.0]);
@@ -1309,7 +997,7 @@ mod tests {
         }
         for inside_out in [false, true] {
             let t = if inside_out { turned(&t) } else { t.clone() };
-            let cut = slice_mesh(&t.concat(), [0.0; 3], &[24.0]);
+            let cut = sections(&t.concat(), &[24.0]);
             assert!(cut[0].iter().all(|p| p.closed), "{cut:?}");
             // The outside less five voids.
             let sum: f32 = areas(&cut[0]).iter().sum();
@@ -1331,7 +1019,7 @@ mod tests {
         for (degrees, expected) in [(0.0f32, [63.0, 75.0]), (30.0, [100.0; 2]), (47.3, [100.0; 2])] {
             let (s, c) = degrees.to_radians().sin_cos();
             let t: Vec<[Vec3; 3]> = cube.iter().map(|t| t.map(|p| [p[0] * c - p[1] * s + 3.7, p[0] * s + p[1] * c - 1.3, p[2]])).collect();
-            let cut = slice_mesh(&t.concat(), [0.0; 3], &[3.0, 6.0]);
+            let cut = sections(&t.concat(), &[3.0, 6.0]);
             for (layer, expected) in cut.iter().zip(expected) {
                 assert!(layer.len() == 1 && layer[0].closed, "{degrees}: {layer:?}");
                 assert!(approx(signed_area(&layer[0].points) as f32, expected, 1e-2), "{degrees}: {layer:?}");
@@ -1340,70 +1028,10 @@ mod tests {
     }
 
     #[test]
-    fn layer_spans() {
-        let s = SliceSettings::default();
-        let spans = s.layers(10.0);
-        assert_eq!(spans.len(), 50);
-        assert_eq!(spans[0], LayerSpan { bottom: 0.0, top: 0.2 });
-        assert!(approx(spans[49].top, 10.0, 1e-5));
-        assert!(approx(spans[10].slice_z(), 2.1, 1e-5));
-
-        let s = SliceSettings {
-            layer_height: 0.2,
-            first_layer_height: 0.3,
-        };
-        let spans = s.layers(1.0);
-        let tops: Vec<f32> = spans.iter().map(|s| s.top).collect();
-        assert_eq!(tops.len(), 5);
-        assert!(approx(tops[0], 0.3, 1e-6) && approx(tops[1], 0.5, 1e-6) && approx(tops[4], 1.1, 1e-6));
-
-        assert!(s.layers(0.0).is_empty());
-        // Zero or negative heights are clamped instead of looping forever.
-        let silly = SliceSettings {
-            layer_height: 0.0,
-            first_layer_height: -1.0,
-        };
-        assert_eq!(silly.layers(1.0).len(), 100);
-    }
-
-    #[test]
-    fn coincident_surfaces_have_one_owner_without_shifting_the_plane() {
-        let mesh = crate::Mesh::cuboid([0.; 3], [3., 4., 1.]);
-        let planes = [1., 0.5, 0., 0.5, 1_f32.next_down(), 1_f32.next_up()];
-        let a = slice_mesh(&mesh.positions, [0.; 3], &planes);
-        let b = slice_mesh_on(&mesh.positions, [0.; 3], &planes, PlaneSide::Below);
-        let c = slice_mesh_on(&mesh.positions, [0.; 3], &planes, PlaneSide::Solid);
-        // The two policies may start the same loop at another corner.
-        assert_eq!((c[0].len(), b[0].len()), (1, 1));
-        assert!(c[0][0].points.iter().all(|p| b[0][0].points.contains(p)));
-        assert_eq!(areas(&c[0]), areas(&b[0]));
-        assert_eq!(c[2], a[2]);
-        assert!(a[0].is_empty() && b[2].is_empty());
-        assert_eq!(a[2].len(), 1);
-        assert_eq!(b[0].len(), 1);
-        assert!(b[0][0].closed && a[2][0].closed);
-        for i in [1, 3, 4, 5] {
-            assert_eq!(a[i], b[i]);
-        }
-    }
-
-    #[test]
-    fn coincident_top_and_bottom_on_different_islands_both_survive() {
-        let mut mesh = crate::Mesh::cuboid([0.; 3], [5., 5., 1.]);
-        mesh.positions
-            .extend(crate::Mesh::cuboid([6., 0., 1.], [9., 3., 3.]).positions);
-        let cuts = slice_mesh_on(&mesh.positions, [0.; 3], &[1., 0.999, 1.001], PlaneSide::Solid);
-        assert_eq!(cuts[0].len(), 2);
-        assert_eq!(cuts[1].len(), 1);
-        assert_eq!(cuts[2].len(), 1);
-        assert!(cuts.iter().flatten().all(|c| c.closed));
-    }
-
-    #[test]
     fn cube_slices_into_ccw_squares() {
-        let cube = Mesh::cuboid([0.0; 3], [10.0; 3]);
-        let planes: Vec<f32> = SliceSettings::default().layers(10.0).iter().map(|s| s.slice_z()).collect();
-        let cuts = slice_mesh(&cube.positions, [5.0, 6.0, 0.0], &planes);
+        let cube = Mesh::cuboid([5., 6., 0.], [15., 16., 10.]);
+        let planes: Vec<f32> = (0..50).map(|i| 0.1 + 0.2 * i as f32).collect();
+        let cuts = sections(&cube.positions, &planes);
         assert_eq!(cuts.len(), 50);
         for layer in &cuts {
             assert_eq!(layer.len(), 1);
@@ -1421,7 +1049,7 @@ mod tests {
     #[test]
     fn tube_has_outer_loop_and_hole() {
         let m = tube(10.0, 6.0, 4.0, 48);
-        let cuts = slice_mesh(&m.positions, [0.0; 3], &[1.0, 2.5]);
+        let cuts = sections(&m.positions, &[1.0, 2.5]);
         for layer in cuts {
             assert_eq!(layer.len(), 2);
             let mut areas: Vec<f64> = layer.iter().map(|p| signed_area(&p.points)).collect();
@@ -1453,17 +1081,26 @@ mod tests {
                 merged.push_triangle(t[0], t[1], t[2]);
             }
         }
-        let cuts = slice_mesh(&merged.positions, [0.0; 3], &[5.0, 0.0, 10.0, 4.9999]);
+        let cuts = sections(&merged.positions, &[5.0, 0.0, 10.0, 4.9999]);
         let at5 = &cuts[0];
         assert_eq!(at5.len(), 1, "{at5:?}");
         assert!(at5[0].closed);
         assert!(approx(signed_area(&at5[0].points) as f32, 100.0, 1e-3));
-        // Exactly at the bottom face: the bottom vertices count as below,
-        // so the side walls are cut at their lower edge.
-        assert_eq!(cuts[1].len(), 1);
-        // Exactly at the top: nothing is strictly above.
-        assert!(cuts[2].is_empty());
+        // A facet owns its highest edge, but not its lowest one.
+        assert!(cuts[1].is_empty());
+        assert_eq!(cuts[2].len(), 1);
         assert_eq!(cuts[3].len(), 1);
+    }
+
+    #[test]
+    fn a_plane_between_two_boxes_cuts_the_lower_one() {
+        let mut mesh = Mesh::cuboid([0.; 3], [3., 4., 1.]);
+        mesh.positions.extend(Mesh::cuboid([6., 0., 1.], [9., 3., 3.]).positions);
+        let planes = [1., 0.5, 0., 1_f32.next_down(), 1_f32.next_up()];
+        let cuts = sections(&mesh.positions, &planes);
+        assert!(cuts.iter().flatten().all(|c| c.closed));
+        let areas: Vec<_> = cuts.iter().map(|cut| areas(cut)).collect();
+        assert_eq!(areas, [vec![12.], vec![12.], vec![], vec![12.], vec![9.]]);
     }
 
     #[test]
@@ -1472,27 +1109,18 @@ mod tests {
         // Remove one triangle of the +x wall (triangles 8 and 9).
         cube.positions.drain(8 * 3..9 * 3);
         cube.normals.remove(8);
-        let cuts = slice_mesh(&cube.positions, [0.0; 3], &[5.0]);
+        let cuts = sections(&cube.positions, &[5.0]);
         assert_eq!(cuts[0].len(), 1);
         assert!(!cuts[0][0].closed);
         assert!(cuts[0][0].points.len() >= 2);
     }
 
-    /// The mesh in its own frame, at heights as they are.
-    fn framed(mesh: &Mesh, planes: &[f32]) -> GridSections {
-        slice_mesh_in_frame(mesh, 0., planes, PlaneSide::Above, MeshHeight::Direct)
-    }
-
     #[test]
-    fn retaining_intersections_preserves_public_sections_and_audit() {
+    fn omitted_points_lie_between_their_neighbours() {
         let mesh = Mesh::cuboid([0.; 3], [3., 4., 1.]);
-        let planes = [0.1, 0.9, 1.5];
-        let (native, audit) =
-            slice_mesh_checked(&mesh.positions, [0.; 3], &planes, PlaneSide::Above);
-        let full = framed(&mesh, &planes).sections;
-        assert_eq!(native, full.layers);
-        assert_eq!(audit, full.audit);
-        assert_eq!(full.omitted.len(), planes.len());
+        let full = slice_mesh(&mesh, 0., &[0.1, 0.9, 1.5]);
+        assert_eq!(full.audit, MeshAudit { shells: 1, ..Default::default() });
+        assert_eq!(full.omitted.len(), 3);
         assert!(full.omitted[2].is_empty());
         for (rings, omitted) in full.layers.iter().zip(full.omitted).take(2) {
             assert_eq!(rings.len(), 1);
@@ -1512,26 +1140,26 @@ mod tests {
     }
 
     #[test]
-    fn scaled_edges_keep_native_sections_and_omitted_vertices_aligned() {
+    fn kept_and_omitted_points_make_the_exact_ring() {
         let mut mesh = Mesh::cuboid([0.; 3], [3., 4., 1.]);
         for p in &mut mesh.positions {
             if p[2] == 1. {
                 p[0] += 0.11001;
             }
         }
-        let grid = framed(&mesh, &[0., 0.5, 1.]);
-        assert!(grid.rings[2].is_empty());
+        let cuts = slice_mesh(&mesh, 0., &[0., 0.5, 1.]);
+        assert!(cuts.rings[0].is_empty());
         // The shifted endpoint scales to 11001. Halfway along this
         // edge, rounding only the interpolated float would give 5500.
-        assert!(grid.rings[1][0].contains(&[5501, 0]));
-        for (i, rings) in grid.rings.iter().enumerate() {
+        assert!(cuts.rings[1][0].contains(&[5501, 0]));
+        for (i, rings) in cuts.rings.iter().enumerate() {
             for (j, ring) in rings.iter().enumerate() {
-                let mut native = grid.sections.layers[i][j].points.clone();
-                for (n, p) in grid.sections.omitted[i][j].iter().enumerate() {
-                    native.insert(p.before + n, p.point);
+                let mut points = cuts.layers[i][j].points.clone();
+                for (n, p) in cuts.omitted[i][j].iter().enumerate() {
+                    points.insert(p.before + n, p.point);
                 }
-                assert_eq!(ring.len(), native.len());
-                for (p, q) in native.iter().zip(ring) {
+                assert_eq!(ring.len(), points.len());
+                for (p, q) in points.iter().zip(ring) {
                     for d in 0..2 {
                         assert!((f64::from(p[d]) * 100_000. - q[d] as f64).abs() <= 1.);
                     }
@@ -1552,7 +1180,7 @@ mod tests {
         ] {
             let mesh = Mesh::cuboid([min, -2., 0.], [max, 2., 1.]);
             let shift = ObjectFrame::new(mesh.bounds().unwrap()).shift();
-            let result = framed(&mesh, &[0.5]);
+            let result = slice_mesh(&mesh, 0., &[0.5]);
             let xs = result.rings[0][0].iter().map(|p| p[0] - shift[0]);
             assert_eq!([xs.clone().min().unwrap(), xs.max().unwrap()], expected);
         }
@@ -1567,15 +1195,15 @@ mod tests {
             }
         }
         let planes = [0., 0.5, 1.];
-        let base = framed(&mesh, &planes);
+        let base = slice_mesh(&mesh, 0., &planes);
         // Beyond the range of Studio's 32-bit ticks.
         mesh.translate([32_768. + 0.375, -131_072. - 0.125, 0.]);
-        let mut shifted = framed(&mesh, &planes);
+        let mut shifted = slice_mesh(&mesh, 0., &planes);
         for p in shifted.rings.iter_mut().flatten().flatten() {
             *p = [p[0] - 3_276_837_500, p[1] + 13_107_212_500];
         }
         assert_eq!(shifted.rings, base.rings);
-        assert_eq!(shifted.sections.audit, base.sections.audit);
+        assert_eq!(shifted.audit, base.audit);
     }
 
     #[test]
@@ -1598,51 +1226,4 @@ mod tests {
         assert!(kept(&[], true).is_empty());
     }
 
-    #[test]
-    fn plate_slicing_tags_objects_and_skips_hidden() {
-        let mut plate = Plate::new([200.0, 200.0]);
-        let a = plate.add("a", Mesh::cuboid([0.0; 3], [20.0, 20.0, 10.0])).unwrap();
-        let b = plate.add("b", tube(10.0, 6.0, 4.0, 24)).unwrap();
-        let sliced = slice_plate(&plate, &SliceSettings::default());
-        assert_eq!(sliced.layers.len(), 50);
-        assert_eq!(sliced.open_contours, 0);
-        let l0 = &sliced.layers[0];
-        assert_eq!(l0.contours.iter().filter(|c| c.object == a).count(), 1);
-        assert_eq!(l0.contours.iter().filter(|c| c.object == b).count(), 2);
-        assert_eq!(l0.contours.iter().filter(|c| c.is_hole()).count(), 1);
-        // The tube ends at 4 mm, so upper layers only hold the cube.
-        assert!(sliced.layers[30].contours.iter().all(|c| c.object == a));
-        // Contours are in world coordinates.
-        let wb = plate.get(a).unwrap().world_bounds();
-        let c = &l0.contours.iter().find(|c| c.object == a).unwrap().points;
-        assert!(c.iter().all(|p| p[0] >= wb.min[0] - 1e-3 && p[0] <= wb.max[0] + 1e-3));
-
-        plate.set_visible(a, false);
-        let sliced = slice_plate(&plate, &SliceSettings::default());
-        assert_eq!(sliced.layers.len(), 20, "trailing layers trimmed to the tube height");
-        assert!(sliced.layers.iter().flat_map(|l| &l.contours).all(|c| c.object == b));
-
-        plate.set_visible(b, false);
-        assert!(slice_plate(&plate, &SliceSettings::default()).is_empty());
-    }
-
-    /// Set SLICER_TEST_STL=/path/to/model.stl to slice a real model.
-    #[test]
-    fn real_model_from_env() {
-        let Ok(path) = std::env::var("SLICER_TEST_STL") else { return };
-        let mesh = crate::parse_stl(&std::fs::read(path).unwrap()).unwrap();
-        let mut plate = Plate::default();
-        plate.add("model", mesh).unwrap();
-        let t = std::time::Instant::now();
-        let sliced = slice_plate(&plate, &SliceSettings::default());
-        eprintln!(
-            "{} layers, {} contours, {} segments, {} open in {:?}",
-            sliced.layers.len(),
-            sliced.contour_count(),
-            sliced.segment_count(),
-            sliced.open_contours,
-            t.elapsed()
-        );
-        assert!(!sliced.is_empty());
-    }
 }

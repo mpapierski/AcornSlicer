@@ -1049,8 +1049,7 @@ fn main() {
         let shift = mesh::ObjectFrame::new(bounds).shift();
         let count = dump.layers("layers", "layer").count();
         let planes: Vec<_> = (0..count).map(|i| (0.1 + 0.2 * i as f64) as f32).collect();
-        let (side, height) = (mesh::PlaneSide::Below, mesh::MeshHeight::Centered);
-        let cuts = mesh::slice_mesh_in_frame(&mesh, -bounds.min[2], &planes, side, height);
+        let cuts = mesh::slice_mesh(&mesh, -bounds.min[2], &planes);
         for (layer, loops) in dump.layers("slice_loops", "polygons") {
             let theirs: Vec<_> = loops.as_array().unwrap().iter().map(polygon).collect();
             let local = |p: &[i64; 2]| clipper6::Point { x: (p[0] - shift[0]) as i32, y: (p[1] - shift[1]) as i32 };

@@ -45,7 +45,7 @@ impl Gpu {
         }))
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
         // Where the CPU and GPU share memory, buffers can be written in
-        // place, with no staging copy (see `PreviewMesh::upload`).
+        // place, with no staging copy (see `vertex_buffer`).
         let shared = adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
             && adapter.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

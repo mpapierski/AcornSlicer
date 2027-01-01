@@ -101,23 +101,14 @@ impl ObjectFrame {
 
     /// The vertices handed to the facet slicer, `lift` mm above the bed.
     pub fn transform(&self, mesh: &IndexedMesh, lift: f64) -> Vec<Vec3> {
-        let rise = (self.translation[2] + lift) as f32;
-        self.transform_with(mesh, |center, z| (z - center) + rise)
-    }
-
-    /// The same XY, but `z` only moves up by `rise`. Studio has no such mode.
-    pub(crate) fn transform_xy(&self, mesh: &IndexedMesh, rise: f32) -> Vec<Vec3> {
-        self.transform_with(mesh, |_, z| z + rise)
-    }
-
-    fn transform_with(&self, mesh: &IndexedMesh, z: impl Fn(f32, f32) -> f32) -> Vec<Vec3> {
         let scale = 1. / TICK;
         let center = self.center.map(|v| v as f32);
         let move_by = [0, 1].map(|i| (self.translation[i] * scale) as f32);
+        let rise = (self.translation[2] + lift) as f32;
         let xy = |p: Vec3, i: usize| (p[i] - center[i]) * scale as f32 + move_by[i];
         mesh.vertices
             .iter()
-            .map(|&p| [xy(p, 0), xy(p, 1), z(center[2], p[2])])
+            .map(|&p| [xy(p, 0), xy(p, 1), (p[2] - center[2]) + rise])
             .collect()
     }
 }
