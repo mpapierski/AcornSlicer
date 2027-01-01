@@ -1149,7 +1149,11 @@ mod tests {
                 for reader in [StudioBrims, StudioOrder] {
                     assert_eq!(inputs(reader).contains(&Other), n > 1, "{reader:?}");
                 }
-                assert_eq!(inputs(Deposits), [Plate, Paths, StudioOrder]);
+                // The objects come in the order of the plate, so the one shown here may be after the others.
+                for input in [Plate, Paths, StudioOrder].into_iter().chain(others) {
+                    assert!(inputs(Deposits).contains(&input), "{input:?}");
+                }
+                assert_eq!(inputs(Deposits).len(), 3 + usize::from(n > 1));
                 assert_eq!(inputs(Travel), [Deposits, Transfers]);
                 assert_eq!(inputs(Limits), [Travel]);
                 assert_eq!(inputs(Landings), [Travel]);
