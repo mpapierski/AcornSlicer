@@ -248,6 +248,26 @@ fn disconnected_islands_and_concave_boundaries_clip_lines() {
     }
 }
 
+/// The lowest layer over a gap has nothing but bridges if there are no walls.
+#[test]
+fn a_layer_of_bridges_alone_has_paths() {
+    let mut floating = Mesh::new();
+    add(&mut floating, [0., 0., 0.], [12., 12., 1.]);
+    add(&mut floating, [0., 0., 1.4], [12., 12., 2.4]);
+    let strength = Strength { walls: 0, ..Strength::default() };
+    let r = run(&Slicer::default(), &plate_with(floating), strength, &HashMap::new());
+    let deposits = |i| {
+        let moves = r.machine.print.moves.iter().filter(|m| m.layer == LayerId(i));
+        moves.filter(|m| m.kind != slicer::MoveKind::Travel).count()
+    };
+    for (i, layer) in r.layers.iter().enumerate() {
+        assert_eq!(layer.paths() > 0, deposits(i) > 0, "layer {i}");
+    }
+    let over_air = &r.layers[7];
+    assert_eq!(over_air.paths(), over_air.bridges);
+    assert!(deposits(5) == 0 && deposits(6) == 0 && over_air.bridges > 0);
+}
+
 #[test]
 fn an_open_surface_is_inspectable_but_has_no_print_paths() {
     let mut sheet = Mesh::new();

@@ -1303,6 +1303,7 @@ impl Slicer {
                         gap_paths: 0,
                         thin_walls: 0,
                         solid_paths: 0,
+                        bridges: 0,
                         infill: 0,
                     });
                 }
@@ -1318,6 +1319,7 @@ impl Slicer {
                 summary.top_skin += part.top_skin[i].segments.len();
                 summary.bottom_skin += part.bottom_skin[i].segments.len();
                 summary.solid_paths += part.solid_paths[i].paths.len();
+                summary.bridges += part.internal_bridges[i].paths.len() + part.external_bridges[i].paths.len();
                 summary.infill += part.infill[i].segments().count();
             }
         }
@@ -1335,8 +1337,20 @@ pub struct Summary {
     pub gap_paths: usize,
     pub thin_walls: usize,
     pub solid_paths: usize,
+    /// Over air and over infill.
+    pub bridges: usize,
     pub infill: usize,
 }
+
+impl Summary {
+    /// How much of any kind there is to print.
+    #[must_use]
+    pub fn paths(&self) -> usize {
+        let &Self { walls, top_skin, bottom_skin, gap_paths, thin_walls, solid_paths, bridges, infill, .. } = self;
+        walls + top_skin + bottom_skin + gap_paths + thin_walls + solid_paths + bridges + infill
+    }
+}
+
 pub struct Report {
     pub plan: Plan,
     pub run: Evaluation<Estimate>,

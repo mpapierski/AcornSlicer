@@ -198,8 +198,10 @@ impl Slicer {
         if l.solid_paths > 0 {
             panel = panel.child(prop_row("Internal solid paths", group_thousands(l.solid_paths)));
         }
-        let others = [l.walls, l.infill, l.top_skin, l.bottom_skin, l.solid_paths];
-        if gaps.iter().chain(&others).sum::<usize>() == 0 {
+        if l.bridges > 0 {
+            panel = panel.child(prop_row("Bridges", group_thousands(l.bridges)));
+        }
+        if l.paths() == 0 {
             panel = panel.child(alarm("No paths on this layer"));
         }
         panel
@@ -309,5 +311,6 @@ fn totals(r: &Report) -> Div {
         .child(prop_row("Total top lines", all(|l| l.top_skin)))
         .child(prop_row("Total bottom lines", all(|l| l.bottom_skin)))
         .child(prop_row("Total internal solid paths", all(|l| l.solid_paths)))
+        .child(prop_row("Total bridges", all(|l| l.bridges)))
         .child(prop_row("Total infill lines", all(|l| l.infill)))
 }
