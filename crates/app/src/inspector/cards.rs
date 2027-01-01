@@ -7,7 +7,7 @@ use super::outputs::{Output, feature, layers_of, node, placed, producer};
 use super::visits::Visit;
 use crate::widgets::*;
 use gpui::{Div, FontWeight, div, prelude::*, px, rgb};
-use slicer::{Action, Branch, Event, Fact, LayerId, Report, StageStats};
+use slicer::{Action, Branch, Event, Fact, LayerId, Node, Report, StageStats};
 use std::collections::BTreeMap;
 use viewport::Feature;
 
@@ -40,7 +40,7 @@ pub(super) fn timing(event: &Event) -> String {
 /// layer did the original work.
 pub(super) fn stage_status(stats: StageStats) -> (String, u32) {
     if stats.logical == 0 {
-        ("No layers".into(), TEXT_DIM)
+        ("Not needed".into(), TEXT_DIM)
     } else if stats.computed > 0 {
         (format!("{}/{} ran", stats.computed, stats.logical), RAN)
     } else if stats.joined > 0 {
@@ -210,7 +210,7 @@ pub(super) fn card(r: &Report, b: &Branch, key: Selection, layer: LayerId, previ
     }
     let event = output.address(r, layer).map(|at| &r.run.events[&at]);
     let port = key.port(r, b);
-    let stage = producer(r, port);
+    let stage = producer(port);
     let title = match (output, key) {
         (_, Selection::Shells) => key.label(r, b),
         (Output::Feature(_, Feature::Contours), _) => format!("Contours · {}", counted(layers_of(r, b), "layer")),
@@ -220,7 +220,7 @@ pub(super) fn card(r: &Report, b: &Branch, key: Selection, layer: LayerId, previ
     };
     card.title(title, event);
     let of_stage = match output {
-        Output::Feature(b, f) => producer(r, node(b, f)),
+        Output::Feature(b, f) => producer(node(b, f)),
         _ => stage,
     };
     if of_stage.name != port.name {
@@ -240,6 +240,9 @@ pub(super) fn card(r: &Report, b: &Branch, key: Selection, layer: LayerId, previ
         }
         Output::Layers(_) | Output::Whole(_) => of_stage_by_key(&mut card, r, b, key, layer),
     }
+    if event.is_none() && !matches!(output, Output::Feature(_, Feature::Footprint)) {
+        card.hint(without_run(r, b, of_stage, layer));
+    }
     origin(&mut card, r, b, output, layer, event, previous);
     card
 }
@@ -258,8 +261,6 @@ fn origin(
         card.fact("Input", event.input.short())
             .fact("Computation", event.key.short())
             .fact("Output", event.output.short());
-    } else if !matches!(output, Output::Feature(_, Feature::Footprint)) {
-        card.hint(without_run(r, b, layer));
     }
     let digest = output.digest(r, layer);
     if matches!(output, Output::Feature(..) | Output::View(_)) {
@@ -284,9 +285,11 @@ fn origin(
 }
 
 /// Why no stage ran for a layer. Studio's algorithms do not get the empty layers at the ends of
-/// an object, which the rest of the plan has, too.
-pub(super) fn without_run(r: &Report, b: &Branch, id: LayerId) -> &'static str {
+/// an object, which the rest of the plan has, too. Some work only on what a part of the objects has,
+/// like bridges over infill.
+pub(super) fn without_run(r: &Report, b: &Branch, stage: &Node, id: LayerId) -> &'static str {
     match r.run.layer_output(&b.regions, id) {
+        _ if stage.is_stage && r.run.stats(stage).logical == 0 => "Nothing in the object needs this stage.",
         Some(regions) if regions.is_empty() => "The object is empty at this layer, so Studio deletes it.",
         _ => "The stage did not run for this layer.",
     }
@@ -365,8 +368,8 @@ fn of_feature(card: &mut Card, r: &Report, b: &Branch, f: Feature, layer: LayerI
             let outlines = feature(r, b, f, layer).map_or(0, |(_, outlines)| outlines);
             card.count("Outlines", outlines);
             // The stage before the one that puts Studio's areas on the grid of the views.
-            if let Some(before) = producer(r, node(b, f)).inputs.first().filter(|_| f.is_area()) {
-                let before = producer(r, before);
+            if let Some(before) = producer(node(b, f)).inputs.first().filter(|_| f.is_area()) {
+                let before = producer(before);
                 card.fact("Areas of", before.name).hint(before.settings.clone());
             }
             card.hint(match f {
@@ -493,7 +496,8 @@ fn of_stage_by_key(card: &mut Card, r: &Report, b: &Branch, key: Selection, laye
             let plan = run.output(r.plan.acceleration.as_ref().unwrap()).unwrap();
             card.fact("Approach", format!("{} mm/s²", plan.approach_mm_s2)).count("XYZ moves", plan.mm_s2.len());
             let mut moves = BTreeMap::new();
-            for (&rate, _) in plan.mm_s2.iter().zip(&r.machine.print.moves).filter(|(_, m)| m.layer == layer) {
+            let own = run_of(r, Some(b.id), layer).map_or(0..0, |i| r.layer_times[i].run.moves.clone());
+            for &rate in &plan.mm_s2[own] {
                 *moves.entry(rate).or_insert(0) += 1;
             }
             card.hint("On this layer, before the limits of the axes:");

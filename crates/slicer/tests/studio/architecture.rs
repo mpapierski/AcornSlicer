@@ -983,6 +983,23 @@ fn sparse_infill_of_a_hollow_part_has_no_settings() {
     }
 }
 
+/// Only a stage has runs. What just picks or joins results tells the inspector where to look.
+#[test]
+fn only_stages_have_runs() {
+    let r = slice(&Slicer::default(), &part(), &options());
+    let mut open: Vec<&slicer::Node> = r.run.events.values().map(|event| &*event.node).collect();
+    assert!(open.iter().all(|node| node.is_stage));
+    let (mut seen, mut picks) = (HashSet::new(), 0);
+    while let Some(node) = open.pop() {
+        if seen.insert(node.id) {
+            picks += usize::from(!node.is_stage);
+            assert!(node.is_stage || r.run.stats(node).logical == 0, "{}", node.name);
+            open.extend(node.inputs.iter().map(|input| &**input));
+        }
+    }
+    assert!(picks > 0);
+}
+
 #[test]
 fn stages_name_what_they_read_through_others() {
     let mut o = options();

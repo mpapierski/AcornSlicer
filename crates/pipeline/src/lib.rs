@@ -120,6 +120,9 @@ pub struct Node {
     pub settings: String,
     pub inputs: Vec<Arc<Node>>,
     pub dependency: Dependency,
+    /// Whether it computes something of its own. The others only select or join what stages
+    /// gave, so that no run of theirs is recorded.
+    pub is_stage: bool,
 }
 
 /// How an output addresses its immediate inputs. Only the logical graph
@@ -155,14 +158,23 @@ impl Node {
         inputs: Vec<Arc<Node>>,
         dependency: Dependency,
     ) -> Arc<Self> {
+        Arc::new(Self::numbered(name, settings, inputs, dependency, false))
+    }
+
+    fn of_stage<S: Stage>(stage: &S, input: &Arc<Node>, dependency: Dependency) -> Arc<Self> {
+        Arc::new(Self::numbered(S::NAME, stage.settings(), vec![input.clone()], dependency, true))
+    }
+
+    fn numbered(
+        name: &'static str,
+        settings: String,
+        inputs: Vec<Arc<Node>>,
+        dependency: Dependency,
+        is_stage: bool,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Arc::new(Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            name,
-            settings,
-            inputs,
-            dependency,
-        })
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self { id, name, settings, inputs, dependency, is_stage }
     }
 
     pub fn address(&self, layer: Option<LayerId>) -> Address {
@@ -575,10 +587,20 @@ impl<T: Data> Port<T> {
         dependency: Dependency,
         eval: impl Fn(&Run, &Arc<Node>) -> Result<Artifact<T>> + Send + Sync + 'static,
     ) -> Self {
-        let node = Node::new(name, settings, inputs, dependency);
         Self {
-            node,
+            node: Node::new(name, settings, inputs, dependency),
             eval: Arc::new(eval),
+        }
+    }
+    fn of_stage<S: Stage>(
+        stage: S,
+        input: &Arc<Node>,
+        dependency: Dependency,
+        eval: impl Fn(&Run, &Arc<Node>, &S) -> Result<Artifact<T>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            node: Node::of_stage(&stage, input, dependency),
+            eval: Arc::new(move |run, node| eval(run, node, &stage)),
         }
     }
     fn get(&self, run: &Run) -> Result<Artifact<T>> {
@@ -600,15 +622,10 @@ impl<T: Data> Port<T> {
     }
     pub fn then<S: Stage<Input = T>>(&self, stage: S) -> Port<S::Output> {
         let input = self.clone();
-        Port::new(
-            S::NAME,
-            stage.settings(),
-            vec![input.node.clone()],
-            move |run, node| {
-                let value = input.get(run)?;
-                run.compute(node, None, &stage, &value)
-            },
-        )
+        Port::of_stage(stage, &self.node, Dependency::Whole, move |run, node, stage| {
+            let value = input.get(run)?;
+            run.compute(node, None, stage, &value)
+        })
     }
     /// Select a small content-addressed input before the next stage's cache
     /// lookup. Like select, this adapter runs without its own cache entry.
@@ -658,41 +675,29 @@ impl<T: Data> Port<Vec<Artifact<T>>> {
         next: fn(&S::Output) -> C,
     ) -> Port<Vec<Artifact<S::Output>>> {
         let input = self.clone();
-        Port::with_dependency(
-            S::NAME,
-            stage.settings(),
-            vec![self.node.clone()],
-            Dependency::Scan,
-            move |run, node| {
-                let items = input.get(run)?;
-                let mut state = Artifact::new(initial.clone());
-                let mut outputs = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    let pair = Artifact::new((item.clone(), state));
-                    let result = run.compute(node, Some(LayerId(i)), &stage, &pair)?;
-                    state = Artifact::new(next(&result));
-                    outputs.push(result);
-                }
-                Ok(Artifact::new(outputs))
-            },
-        )
+        Port::of_stage(stage, &self.node, Dependency::Scan, move |run, node, stage| {
+            let items = input.get(run)?;
+            let mut state = Artifact::new(initial.clone());
+            let mut outputs = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let pair = Artifact::new((item.clone(), state));
+                let result = run.compute(node, Some(LayerId(i)), stage, &pair)?;
+                state = Artifact::new(next(&result));
+                outputs.push(result);
+            }
+            Ok(Artifact::new(outputs))
+        })
     }
 
     /// One independent address per item. The event index is the ordinal in
     /// this batch, while only the item's content contributes to the cache key.
     pub fn map_items<S: Stage<Input = T>>(&self, stage: S) -> Port<Vec<Artifact<S::Output>>> {
         let input = self.clone();
-        Port::with_dependency(
-            S::NAME,
-            stage.settings(),
-            vec![self.node.clone()],
-            Dependency::Each,
-            move |run, node| {
-                let items = input.get(run)?;
-                let compute = |i| run.compute(node, Some(LayerId(i)), &stage, &items[i]);
-                parallel(0..items.len(), compute).map(Artifact::new)
-            },
-        )
+        Port::of_stage(stage, &self.node, Dependency::Each, move |run, node, stage| {
+            let items = input.get(run)?;
+            let compute = |i| run.compute(node, Some(LayerId(i)), stage, &items[i]);
+            parallel(0..items.len(), compute).map(Artifact::new)
+        })
     }
 }
 

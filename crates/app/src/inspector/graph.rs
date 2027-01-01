@@ -201,7 +201,7 @@ fn cards(r: &Report, b: &Branch, hook: usize) -> impl Iterator<Item = Selection>
 
 /// The stages of an object that have only a digest for other previews.
 pub(super) fn stages_of<'a>(r: &'a Report, b: &'a Branch) -> [&'a Node; 3] {
-    [Shells, Paths, Islands].map(|card| producer(r, card.port(r, b)))
+    [Shells, Paths, Islands].map(|card| producer(card.port(r, b)))
 }
 
 /// Those that run once for the plate. Procedures have a history of their own, and the blocks of
@@ -369,11 +369,11 @@ impl Selection {
     pub(super) fn output<'a>(self, r: &'a Report, b: &'a Branch) -> Option<Output<'a>> {
         Some(match self {
             Geometry(f) => Output::Feature(b, f),
-            Shells | Paths | Islands => Output::Layers(producer(r, self.port(r, b))),
+            Shells | Paths | Islands => Output::Layers(producer(self.port(r, b))),
             Hook(..) | Other | Parse | Replay => return None,
             _ => match self.view(r, b) {
                 Some(view) => Output::View(view),
-                None => Output::Whole(producer(r, self.port(r, b))),
+                None => Output::Whole(producer(self.port(r, b))),
             },
         })
     }
@@ -458,7 +458,7 @@ impl Selection {
         match self {
             Geometry(Feature::Footprint) if layer.0 > 0 => ("Bypassed".into(), TEXT_DIM),
             Geometry(f) if self.is_shown_only() => {
-                let (_, color) = stage_status(r.run.stats(producer(r, node(b, f))));
+                let (_, color) = stage_status(r.run.stats(producer(node(b, f))));
                 let shown = feature(r, b, f, layer);
                 let noun = if f.is_path() { "line" } else { "outline" };
                 (shown.map_or("No layer".into(), |(_, n)| counted(n, noun)), color)
@@ -466,7 +466,7 @@ impl Selection {
             Other => {
                 let mut total = StageStats::default();
                 for other in r.plan.branches.iter().filter(|other| other.id != b.id) {
-                    let stats = r.run.stats(producer(r, &other.walls.node));
+                    let stats = r.run.stats(producer(&other.walls.node));
                     total.logical += stats.logical;
                     total.computed += stats.computed;
                     total.joined += stats.joined;
@@ -474,7 +474,7 @@ impl Selection {
                 }
                 stage_status(total)
             }
-            _ => stage_status(r.run.stats(producer(r, self.port(r, b)))),
+            _ => stage_status(r.run.stats(producer(self.port(r, b)))),
         }
     }
 }
@@ -1009,10 +1009,10 @@ mod tests {
         }
         let r = open_all_cards_of_studio(torn);
         let b = &r.plan.branches[0];
-        let stage = producer(&r, node(b, Feature::BottomMask));
+        let stage = producer(node(b, Feature::BottomMask));
         for id in (0..r.layers.len()).map(LayerId) {
             assert_eq!(r.run.event(stage, Some(id)).is_none(), id.0 < 21, "{id:?}");
-            assert_eq!(without_run(&r, b, id).contains("Studio deletes"), id.0 < 21, "{id:?}");
+            assert_eq!(without_run(&r, b, stage, id).contains("Studio deletes"), id.0 < 21, "{id:?}");
         }
         // An edit that empties a layer has a reason there, too.
         let before = open_all_cards_of_studio(whole);

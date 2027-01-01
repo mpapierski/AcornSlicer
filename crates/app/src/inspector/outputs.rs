@@ -5,10 +5,11 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use viewport::Feature;
 
-/// The stage that did the work for an output. Projections of an output have no events.
-pub(super) fn producer<'a>(r: &Report, node: &'a Node) -> &'a Node {
+/// The stage that did the work for an output. Projections of an output have no runs. A stage that
+/// had no layer to work on has none either, but its settings are still those of the output.
+pub(super) fn producer(node: &Node) -> &Node {
     let mut at = node;
-    while r.run.stats(at).logical == 0 {
+    while !at.is_stage {
         let Some(input) = at.inputs.first() else { return node };
         at = input;
     }
@@ -88,7 +89,7 @@ impl Output<'_> {
     pub fn address(self, r: &Report, id: LayerId) -> Option<Address> {
         let node = match self {
             Self::View(view) => return view.address(&r.run, id),
-            Self::Feature(b, f) => producer(r, node(b, f)),
+            Self::Feature(b, f) => producer(node(b, f)),
             Self::Layers(node) => node,
             Self::Whole(node) => return Some(node.address(None)).filter(|at| r.run.events.contains_key(at)),
         };

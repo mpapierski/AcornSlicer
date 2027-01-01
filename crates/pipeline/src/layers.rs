@@ -214,12 +214,7 @@ impl<T: Data> LayerPort<T> {
     pub fn map<S: Stage<Input = T>>(&self, stage: S) -> LayerPort<S::Output> {
         let input = self.clone();
         LayerPort {
-            node: Node::new(
-                S::NAME,
-                stage.settings(),
-                vec![self.node.clone()],
-                Dependency::SameLayer,
-            ),
+            node: Node::of_stage(&stage, &self.node, Dependency::SameLayer),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| r.compute(node, Some(id), &stage, &input.get(r, s, id)?)),
         }
@@ -266,12 +261,7 @@ impl<T: Data> LayerPort<T> {
     pub fn map_first_only<S: Stage<Input = T, Output = T>>(&self, first: S) -> Self {
         let input = self.clone();
         LayerPort {
-            node: Node::new(
-                S::NAME,
-                first.settings(),
-                vec![self.node.clone()],
-                Dependency::SameLayer,
-            ),
+            node: Node::of_stage(&first, &self.node, Dependency::SameLayer),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| {
                 let source = input.get(r, s, id)?;
@@ -313,7 +303,7 @@ impl<T: Data> LayerPort<T> {
         let input = self.clone();
         let down = order == Dependency::ScanDown;
         LayerPort {
-            node: Node::new(S::NAME, stage.settings(), vec![self.node.clone()], order),
+            node: Node::of_stage(&stage, &self.node, order),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| {
                 // The caller already owns the slot at id. Walk backwards

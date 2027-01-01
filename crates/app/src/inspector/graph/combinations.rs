@@ -662,6 +662,53 @@ fn a_card_tells_when_an_edit_takes_the_result_of_a_layer_away() {
     }
 }
 
+/// A stage that has nothing to do in an object still has its own name and settings, and does not
+/// show those of the stage before it.
+#[test]
+fn a_stage_without_work_has_its_own_card() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("low", mesh::Mesh::cuboid([0.; 3], [20., 20., 1.])).unwrap();
+    let r = slice(&slicer::Slicer::default(), &plate, &standard(), &Local::new());
+    let b = &r.plan.branches[0];
+    let mut without = BTreeSet::new();
+    for (i, view) in b.studio_stages.iter().enumerate() {
+        let told = card(&r, b, Studio(i), LayerId(2), None);
+        assert_eq!(producer(Studio(i).port(&r, b)).name, view.name);
+        assert_eq!(told.value("Result of"), None, "{}", told.text());
+        if r.run.stats(producer(Studio(i).port(&r, b))).logical == 0 {
+            without.insert(view.name);
+            assert!(told.text().contains("Nothing in the object needs this stage."), "{}", told.text());
+            assert_eq!(Studio(i).status(&r, b, LayerId(2)).0, "Not needed", "{}", view.name);
+        }
+    }
+    assert!(without.contains("Bridges over infill"), "{without:?}");
+}
+
+/// One object after another has a run of its own for a layer, and the moves of the others at that
+/// height are not in it.
+#[test]
+fn accelerations_are_those_of_the_shown_run() {
+    let mut plate = Plate::new([256.; 2]);
+    for height in [1., 2.] {
+        plate.add("block", mesh::Mesh::cuboid([0.; 3], [10., 10., height])).unwrap();
+    }
+    plate.arrange();
+    for sequence in [slicer::Sequence::ByLayer, slicer::Sequence::ByObject] {
+        let mut o = standard();
+        o.planning.sequence = sequence;
+        let r = slice(&slicer::Slicer::default(), &plate, &o, &Local::new());
+        let moves = &r.machine.print.moves;
+        for b in &r.plan.branches {
+            let by_layer = sequence == slicer::Sequence::ByLayer;
+            let own = moves.iter().filter(|m| m.layer == LayerId(2) && (by_layer || m.object == b.id)).count();
+            let told = card(&r, b, Acceleration, LayerId(2), None).text();
+            let counts = told.lines().filter_map(|line| line.split_once(" mm/s² · ")?.1.split(' ').next());
+            let all: usize = counts.map(|count| count.replace(',', "").parse::<usize>().unwrap()).sum();
+            assert_eq!(all, own, "{sequence:?}\n{told}");
+        }
+    }
+}
+
 /// Stages without a card, each with the reason. A stage that is new has to get one or the other.
 const WITHOUT_CARD: [(&str, &str); 7] = [
     ("Island rings", "The islands as rings, which Regions and Footprint show in whole micrometres"),
@@ -694,7 +741,7 @@ fn hidden(r: &Report) -> Vec<&'static str> {
                     // What the viewport draws.
                     nodes.extend(f.regions(b).map(|p| &*p.node));
                 }
-                shown.extend(nodes.into_iter().map(|node| producer(r, node).id));
+                shown.extend(nodes.into_iter().map(|node| producer(node).id));
             }
         }
     }
