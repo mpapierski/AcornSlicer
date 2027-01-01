@@ -436,8 +436,8 @@ impl Stage for Assemble {
     }
 }
 
-/// One source for plate assembly, bed contact and mapping local observations
-/// to machine moves. Apply the local grid correction before rounding XY.
+/// Where an object is on the plate, for its paths, its contact with the bed and what the views
+/// look up for a move. All of them round it the same way.
 #[derive(Clone, Copy, Hash)]
 pub struct Placement {
     pub id: ObjectId,
@@ -449,7 +449,8 @@ impl Placement {
         Self { id, xy: xy.map(f64::to_bits), frame }
     }
 
-    /// Raw mesh sections precede the local XY frame change.
+    /// In millimetres, for the coordinates of the mesh. Paths have the centre of Studio's object
+    /// for their origin, see `offset_um()`.
     pub fn source_offset(&self) -> [f64; 2] {
         self.xy.map(f64::from_bits)
     }
@@ -492,7 +493,8 @@ pub struct Branch {
     pub contours: LayerPort<Contours>,
     /// Makes material of the contours.
     pub slice_closing: Arc<Node>,
-    /// The material of each layer, for the views and the checks. Studio's own outlines are finer.
+    /// The material of each layer in whole micrometres, for the views and the checks. The stages
+    /// that make paths have Studio's units.
     pub regions: LayerPort<Regions>,
     /// The same, with a first layer that is narrower for the elephant foot.
     pub footprint: LayerPort<Regions>,
@@ -506,13 +508,13 @@ pub struct Branch {
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
     pub support: SupportBranch,
-    /// The placement-independent baseline. PlacedPaths::order is the chosen order.
+    /// The strokes of a layer in the order of printing.
     pub order: LayerPort<LocalOrder>,
     /// Which layers the object has.
     pub layer_heights: StageView,
     /// What Studio does to layers near the bed.
     pub bottom_repair: StageView,
-    /// Bambu Studio's algorithms in the order of their work.
+    /// The stages that make the paths, in the order of their work.
     pub studio_stages: Vec<StageView>,
     /// Of bridges over air, then of those over infill.
     pub(crate) bridge_areas: [LayerPort<Regions>; 2],
@@ -535,8 +537,8 @@ impl Branch {
     }
 }
 
-/// Bambu Studio's algorithms that work on all objects together: for the layers of the plate, or for
-/// those of each object if one is finished before the next begins.
+/// The stages that work on all objects together: for the layers of the plate, or for those of each
+/// object if one is finished before the next begins.
 pub struct StudioStages(Vec<(Option<mesh::ObjectId>, PlateStages)>);
 
 impl StudioStages {
@@ -578,7 +580,7 @@ impl PlateStages {
     }
 }
 
-/// The layers that Studio's algorithms wrote, for a listing with the printer's procedures.
+/// The layers with their text, for a listing with the printer's procedures.
 pub(crate) struct WrittenLayers {
     lines: Port<gcode::Written>,
     order: Port<Vec<Artifact<native::Ordered>>>,
@@ -602,7 +604,7 @@ pub struct Plan {
     pub export: Option<ExportPlan>,
     reads: reads::Reads,
     pub replay: Option<replay::ReplayPlan>,
-    /// Bambu Studio's algorithms for the whole plate, from brims to the speeds of paths.
+    /// The stages for the whole plate, from brims to the fan.
     pub studio: StudioStages,
     bed_size: [f32; 2],
     pub(crate) written: WrittenLayers,
@@ -671,7 +673,7 @@ impl Part {
     ) -> Self {
         use OptionKey::*;
         let planning = overrides.planning(plate);
-        // The fine grid follows Studio's object, whose centre it truncates to a tick.
+        // Paths have the centre of Studio's object for their origin, which it truncates to a unit.
         let shift = mesh.bounds.map_or([0; 2], |bounds| mesh::ObjectFrame::new(bounds).shift());
         let frame = stages::SectionFrame::centered(shift);
         let mesh = Port::source("Mesh", mesh);

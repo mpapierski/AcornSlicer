@@ -331,7 +331,7 @@ impl Sorter {
     }
 }
 
-/// Strokes on the grid of the rest of the plan.
+/// The strokes of a layer in whole micrometres, sorted by what they are.
 #[derive(Hash)]
 struct Project {
     /// Offset of the nozzle and where the bed starts, in micrometres.

@@ -1069,7 +1069,7 @@ impl<'a> Binder<'a> {
     }
 }
 
-/// The objects' part of the input, taken before the rest of the plan consumes them.
+/// What the moves need of the objects besides their strokes.
 pub(crate) struct MotionSource {
     layers: Port<Vec<Artifact<Layers>>>,
     grounds: Port<Vec<Artifact<Grounds>>>,

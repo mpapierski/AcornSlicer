@@ -270,8 +270,7 @@ fn names(plan: &Plan, node: &Node, key: OptionKey) -> bool {
     [0, 1].into_iter().any(|l| plan.setting_inputs(node, LayerId(l)).numeric.contains(&key))
 }
 
-/// The stages that make the paths of each part, wherever it stands: Studio's algorithms and
-/// all that they read.
+/// The stages that make the paths of each part, wherever it stands, and all that they read.
 fn object_stages(plan: &Plan) -> HashSet<u64> {
     let mut out = HashSet::new();
     let mut open: Vec<&Node> = Vec::new();
@@ -579,7 +578,7 @@ impl Case<'_> {
         self.row(&before, &warm, None);
         let stages = object_stages(&warm.trace.report.plan);
         if stages.is_empty() {
-            self.broke("Studio's algorithms do not make the paths");
+            self.broke("No stage makes the paths of the parts");
         }
         let ran = list(warm.trace.ran_of(&stages));
         if !ran.is_empty() {

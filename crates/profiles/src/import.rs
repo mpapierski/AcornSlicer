@@ -52,7 +52,7 @@ fn flatten<'a>(
 }
 
 impl Registry {
-    /// Start with usable native profiles, even on machines without a vendor installation.
+    /// Start with the built-in profiles, which need no installation of a vendor.
     pub fn local() -> Self {
         let mut registry = Self::native();
         let paths = match std::env::var_os("SLICER_PROFILE_PATH") {

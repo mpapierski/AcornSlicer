@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! What the views and the archive tell about a print with Bambu Studio's algorithms: it comes
-//! from the stages that decide on the print, and nothing works for it unseen.
+//! What the views and the archive tell about a print: it comes from the stages that decide on the
+//! print, and nothing works for it unseen.
 use super::prints::{plan_with_templates, plate_with, standard};
 use mesh::{Mesh, Plate};
 use slicer::{Action, Planning, Report, Slicer};
@@ -88,7 +88,7 @@ fn a_print_has_one_time() {
     assert!(before > 0. && before < total);
     assert_eq!(((seconds + 0.5) / 60.) as u64, first_mark(&r));
     assert_eq!(r.x1c_progress().unwrap()[0].remaining_minutes, first_mark(&r));
-    // What the views need of our own motion stays.
+    // What the views show besides the time stays.
     let peaks = r.run.value.peaks;
     assert!(peaks.flow_mm3_s > 0. && peaks.average_mm_s > 0.);
     // Without the printer's procedures there is only the time of the moves.

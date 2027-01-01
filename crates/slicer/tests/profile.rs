@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 #[allow(dead_code)]
 mod prints;
 
-/// Studio's algorithms, with lines that reach into the walls.
+/// Lines that reach into the walls.
 fn planning() -> Planning {
     Planning { infill_overlap_percent: 15, ..prints::planning() }
 }

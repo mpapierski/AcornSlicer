@@ -39,7 +39,7 @@ impl Registry {
                     first_fan_layers: Some(1),
                     auxiliary_fan: None,
                     first_fan_percent: Some(0),
-                    // Without a threshold Studio's cooling always has the minimum, and ours the maximum.
+                    // Without a threshold the fan always has the minimum.
                     fan_threshold_ms: Some(0),
                     slow_short_layers: true,
                     min_layer_ms: Some(0),

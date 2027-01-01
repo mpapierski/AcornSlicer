@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Bambu Studio's own path planning as stages of the graph, from islands to the order of
-//! printing. The algorithms are in the `studio` crate; each stage passes on what Studio has
-//! at that point, in its units and order. `project` turns the result into the paths that the
-//! rest of the plan reads.
+//! Bambu Studio's path planning as stages of the graph, from islands to the text of the layers.
+//! The algorithms are in the `studio` crate; each stage passes on what Studio has at that point,
+//! in its units and order. `project` turns the strokes of an object into whole micrometres for the
+//! moves, the checks and the views.
 mod brim;
 mod fan;
 mod fills;

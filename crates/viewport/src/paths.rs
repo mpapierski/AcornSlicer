@@ -538,8 +538,8 @@ impl PathCache {
         for (branch, part) in report.plan.branches.iter().zip(&report.plate.objects) {
             let mut features = Vec::with_capacity(Feature::ALL.len());
             for feature in Feature::ALL {
-                // Slice closing previews the public projection. Reuse its
-                // buffers instead of counting and uploading the same edges twice.
+                // Slice closing shows the same edges as the regions. Reuse their
+                // buffers instead of counting and uploading them twice.
                 if feature == Feature::SliceClosing {
                     continue;
                 }

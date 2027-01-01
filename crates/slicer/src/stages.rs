@@ -44,9 +44,8 @@ pub struct Contour {
 }
 pub type Contours = Vec<Contour>;
 
-/// Closed cuts only. Retain the fraction lost by the public µm projection
-/// without copying another set of 64-bit XY coordinates into the cache.
-/// Two distinct intersections can occupy one µm cell, including the seam.
+/// What a point of a loop loses when it is rounded to micrometres, so that the cache does not hold
+/// both. Two different points of a loop can round to one, also the first and the last.
 #[derive(Hash)]
 struct CutOffset {
     fraction: [i32; 2],
@@ -84,9 +83,9 @@ impl CutOffset {
     }
 }
 
-/// One of Studio's slice loops. The µm contour leaves out points that are
-/// corners on the 10 nm grid, and all points of a loop too small for it.
-/// Without `offsets` the loop has no contour.
+/// One of Studio's loops. Its contour in micrometres leaves out points that are corners only in
+/// Studio's units, and all points of a loop that is too small. Without `offsets` the loop has no
+/// contour.
 #[derive(Hash, Default)]
 struct CutRing {
     offsets: Vec<CutOffset>,
@@ -234,9 +233,8 @@ impl Tops {
     }
 
     pub(crate) fn planes(&self) -> Planes {
-        // PrintObjectSlice.cpp, new_layers(). Round the middle once when handing it to the mesh
-        // slicer. Averaging two f32 layer boundaries can put a coplanar face on the wrong side
-        // before the configured vertex tie policy even sees it.
+        // PrintObjectSlice.cpp, new_layers(). The middle is rounded only once. That of two rounded
+        // heights can be on the other side of a flat face.
         let middle = |layer| self.span(layer).map(|[below, top]| 0.5 * (below + top));
         Planes {
             middles: (0..).map_while(middle).map(|z| (z as f32).to_bits()).collect(),
@@ -343,7 +341,7 @@ impl Stage for Cut {
         let mut layers = Vec::with_capacity(planes.len());
         let mut detail = Vec::with_capacity(planes.len());
         // TriangleMeshSlicer.cpp:195-225, 503-510. Only top edges contribute on an exact tie after
-        // centring the mesh and putting it back on the bed. All paths use object-local XY.
+        // centring the mesh and putting it back on the bed.
         // Bambu Studio v02.09.02.62, ModelVolume::center_geometry_after_creation
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
         // float endpoint is centred before scaling. Even a one-unit change
@@ -503,7 +501,7 @@ mod tests {
         let cuts = cut(mesh);
         let rings = cuts.detail[0].rings(&cuts.layers[0]);
         assert_eq!(rings.len(), 1);
-        // Scaling before centring loses several 10 nm units here.
+        // Scaling before centring would be off by several units here.
         for x in [819_225_000, 819_425_000] {
             for y in [-1_638_412_500, -1_638_312_500] {
                 assert!(rings[0].contains(&[x, y]));
@@ -582,7 +580,7 @@ mod tests {
     #[test]
     fn detail_restores_a_grid_corner_without_splitting_flat_edges() {
         // The middle vertex misses the segment by 0.3 nm before rounding.
-        // On the 10 nm working grid it becomes a distinct corner.
+        // In Studio's units it becomes a corner of its own.
         let points = [[0., 0.], [1., 0.000010], [1., 1.]];
         let omitted = vec![
             mesh::OmittedPoint {

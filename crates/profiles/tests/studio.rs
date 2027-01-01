@@ -1,4 +1,4 @@
-//! Who made a process does not decide whether Studio's algorithms print it.
+//! Who made a process does not decide how it prints.
 use mesh::{Mesh, Plate};
 use profiles::{Id, Job, OptionKey, Registry, Resolved};
 use serde_json::json;

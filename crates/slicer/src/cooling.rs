@@ -74,11 +74,11 @@ impl Stage for Reduced {
     }
 }
 
-/// Keep the timing reduction separate so fan edits never scan the motion body.
+/// Apart from the fans, so that an edit to them does not go through the moves.
 #[derive(Clone, Debug, Hash)]
 pub struct LayerTime {
     pub run: LayerRun,
-    /// After the slowdown, by our own count. Studio decides by one without accelerations.
+    /// After the slowdown, with accelerations. Studio decides on it by a time without them.
     pub duration_ms: u64,
 }
 #[derive(Hash)]

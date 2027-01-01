@@ -587,8 +587,8 @@ impl OptionKey {
     }
 }
 
-/// Settings of Bambu Studio's algorithms that are no `OptionKey`: the app has no field for them
-/// or one of its own. A stage that reads one names it, like a number.
+/// Settings of Bambu Studio that are no `OptionKey`: the app has no field for them, or a special
+/// one. A stage that reads one names it, like a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Switch {
     VerticalShells,

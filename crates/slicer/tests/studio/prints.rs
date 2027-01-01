@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Prints with Bambu Studio's algorithms, for tests inside and outside of the crate.
+//! Prints for tests inside and outside of the crate.
 use mesh::{Plate, SliceSettings};
 use slicer::procedures::{FirmwarePolicy, Procedure, Procedures};
 use slicer::{Density, OwnSpeed, Plan, Planning, Slicer, Speed, Strength};

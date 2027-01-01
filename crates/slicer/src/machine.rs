@@ -133,7 +133,7 @@ pub struct SpeedSettings {
     /// Process speed controls for the four partial overhang bands.
     /// A zero entry inherits the ordinary wall speed.
     pub overhang_bands_mm_s: [Speed; 4],
-    /// No-contact speed. None disables wall slowdown and splitting.
+    /// Of walls with nothing below. None disables the slowdown.
     pub overhang_wall_mm_s: Option<Speed>,
     pub travel_mm_s: Speed,
     /// Thousandths of a cubic millimetre per second.
@@ -554,7 +554,7 @@ impl Stage for EstimateTime {
     }
 }
 
-/// What the views need of the timing if the time itself comes from Studio's estimate.
+/// What the views show besides the time if that comes from Studio's estimate.
 #[derive(Hash)]
 pub(crate) struct FindPeaks;
 impl Stage for FindPeaks {
@@ -645,8 +645,7 @@ pub(crate) fn own_estimate(timing: &Port<Timing>, filament: &Port<FilamentPlan>)
     estimate(&seconds, &peaks, filament)
 }
 
-/// Resolved plate motion for preview and analysis.
-/// The original geometric plan stays independently addressable and cacheable.
+/// All about the moves of the plate, for the views and the checks.
 pub struct MachinePlan {
     pub print: Artifact<PrintPlan>,
     pub extrusion: Artifact<ExtrusionPlan>,

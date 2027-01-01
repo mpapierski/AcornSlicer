@@ -88,13 +88,12 @@ pub struct FanSettings {
     pub min_percent: u32,
     pub max_percent: u32,
     /// Below this duration, interpolate toward the maximum fan speed.
-    /// With zero, Studio's algorithms always have the minimum after the initial layers, and our
-    /// older ones the maximum.
+    /// With zero the fan always has the minimum after the first layers.
     pub threshold_ms: u32,
     /// Whether the fan runs at its minimum on slower layers. Otherwise it rests.
     pub keeps_running: bool,
     /// The fan speeds up from the first layers to this one, counted from one, if there are any
-    /// between them. Only Studio's order knows this and the next.
+    /// between them.
     pub full_layer: u32,
     pub overhang: Option<OverhangFan>,
 }

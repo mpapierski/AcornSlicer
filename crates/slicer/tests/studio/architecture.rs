@@ -601,7 +601,7 @@ fn an_edit_of_a_print_of_one_layer_equals_a_cold_slice() {
     }
 }
 
-/// A stage of Studio's algorithms that ran because of a switch has another text than before.
+/// A stage that ran because of a switch has another text than before.
 #[test]
 fn texts_of_stages_name_the_switches_in_their_keys() {
     let (engine, plate, base) = (Slicer::default(), sloped(), options());

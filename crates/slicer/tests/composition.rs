@@ -306,7 +306,7 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     assert_eq!(computed(&edited), with(&["Bind", "Compile", "Expand", "Project"]));
     assert!(edited.gcode.as_str().contains("G28\n; edited\n; MACHINE_START_GCODE_END\n"));
     spec.policy = FirmwarePolicy::Generic;
-    // Without the printer's procedures the time is our own estimate.
+    // Without the printer's procedures the time is that of the moves.
     for (dialect, stages) in
         [(Dialect::Marlin, &["Timing", "Estimate", "G-code"][..]), (Dialect::Klipper, &["G-code"])]
     {

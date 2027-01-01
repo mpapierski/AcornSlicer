@@ -112,8 +112,8 @@ mod tests {
             width: 240,
             wall: false,
         };
-        // At distance 240 µm a floating projection used to accept
-        // tangency when this 3:4 bank was visited in reverse.
+        // In floating point a distance of exactly 240 µm could count as less for this 3:4 bank,
+        // depending on its direction.
         assert!(!bank.touches([1600, 2500], 240));
         assert!(bank.touches([1600, 2500], 241));
 

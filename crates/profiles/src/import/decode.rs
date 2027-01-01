@@ -721,7 +721,7 @@ impl Reader<'_> {
         Ok(width)
     }
     // A partial profile cannot supply safe machine setup commands. In
-    // particular never substitute the native XYZ defaults for missing fields.
+    // particular never substitute the built-in XYZ defaults for missing fields.
     fn controller_limits(&mut self, axes: slicer::AxisLimits) -> Option<slicer::ControllerLimits> {
         let mut read = |key, scale| self.number(key, 0, scale).ok().flatten().filter(|v| *v > 0);
         for key in [

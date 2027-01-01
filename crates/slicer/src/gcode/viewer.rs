@@ -110,7 +110,7 @@ struct PreviewEvidence {
 #[derive(Hash)]
 struct Overhangs {
     count: usize,
-    /// The moves say it once more by what they are for the rest of the plan.
+    /// Whether any move of the plan is one.
     any: bool,
 }
 
