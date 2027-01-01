@@ -500,7 +500,6 @@ impl Stage for Replay {
 #[derive(Hash)]
 struct Check {
     firmware: Firmware,
-    max_flow_milli: u32,
     has_acceleration: bool,
     /// With the printer's procedures the listing has Studio's way to the first path.
     studio: Option<StudioApproach>,
@@ -587,35 +586,6 @@ impl Check {
         let [u, v] = self.firmware.origin_um;
         let [a, b] = self.firmware.tool_offset_um;
         [(x + u - a) * 1000, (y + v - b) * 1000, z * 1000]
-    }
-
-    /// E with six decimals, which carries its rounding error to the next deposit, and the feed
-    /// that keeps it within the flow limit.
-    fn encoded(
-        &self,
-        start: Option<[i64; 3]>,
-        end: [i64; 3],
-        mut feed: f64,
-        length_mm: f64,
-        mapping: &FilamentMapping,
-        residual: &mut f64,
-    ) -> (i64, f64) {
-        let exact = length_mm + *residual;
-        let rounded = nm(exact);
-        *residual = exact - rounded as f64 / 1e6;
-        if let Some(start) = start
-            && rounded > 0
-        {
-            let d = (0..3)
-                .map(|i| (end[i].abs_diff(start[i]) / 1000) as f64)
-                .map(|x| x * x)
-                .sum::<f64>()
-                .sqrt()
-                / 1000.;
-            let max_e = mapping.length_mm(f64::from(self.max_flow_milli) / 1000.);
-            feed = feed.min(max_e * d / (rounded as f64 / 1e6));
-        }
-        (rounded, feed)
     }
 
     /// Whether Studio pulls the filament for the scan of the first layer on the way to the first
@@ -830,9 +800,7 @@ impl Stage for Check {
         let mut shutdown = false;
         let mut setup = Setup::default();
         let mut line = 0;
-        let mut residual = 0.;
         let mut last_body = None;
-        let terse = job.body.notation.is_terse();
         let mut curves = job.body.notation.curves.iter().peekable();
         for block in blocks.iter() {
             out.starts.push(line);
@@ -1071,7 +1039,7 @@ impl Stage for Check {
                     match sample.as_ref().map(|s| &s.kind) {
                         Some(SampleKind::Comment) => continue,
                         Some(SampleKind::Acceleration) if self.has_acceleration => continue,
-                        Some(SampleKind::Feed) if terse => continue,
+                        Some(SampleKind::Feed) => continue,
                         Some(SampleKind::Still) if self.studio.is_some() => {
                             let nm = sample.as_ref().and_then(|s| s.delta_nm).unwrap_or(i64::MAX);
                             if nm > STILL_NM {
@@ -1099,22 +1067,17 @@ impl Stage for Check {
                                 feed_mm_s,
                             } => {
                                 frame.leave();
-                                let end = self.machine(to);
-                                let start = expected_at.replace(end);
+                                expected_at = Some(self.machine(to));
                                 out.checked_moves += 1;
                                 material += mapping.length_mm(volume_mm3);
-                                if terse {
-                                    // Studio multiplies in another order, so halves go either way.
-                                    let steps = material * 1e5;
-                                    let halfway = |nm: &i64| {
-                                        nm % 10 == 0 && (steps - *nm as f64 / 10.).abs() < 0.500_001
-                                    };
-                                    let spelled = sample.as_ref().and_then(|s| s.delta_nm);
-                                    let spelled = spelled.map(|nm| nm + carried).filter(halfway);
-                                    (spelled.unwrap_or(steps.round() as i64 * 10), feed_mm_s)
-                                } else {
-                                    self.encoded(start, end, feed_mm_s, material, mapping, &mut residual)
-                                }
+                                // Studio multiplies in another order, so halves go either way.
+                                let steps = material * 1e5;
+                                let halfway = |nm: &i64| {
+                                    nm % 10 == 0 && (steps - *nm as f64 / 10.).abs() < 0.500_001
+                                };
+                                let spelled = sample.as_ref().and_then(|s| s.delta_nm);
+                                let spelled = spelled.map(|nm| nm + carried).filter(halfway);
+                                (spelled.unwrap_or(steps.round() as i64 * 10), feed_mm_s)
                             }
                             Command::Wipe {
                                 to,
@@ -1180,14 +1143,8 @@ impl Stage for Check {
                         )
                     }
                     let milli = feed * 60000.;
-                    let as_planned = |feed: i64| {
-                        if terse {
-                            // Studio leaves out a feed in the same whole mm/min as the last.
-                            feed / 1000 == milli.round() as i64 / 1000
-                        } else {
-                            feed == milli.floor() as i64
-                        }
-                    };
+                    // Studio leaves out a feed in the same whole mm/min as the last.
+                    let as_planned = |feed: i64| feed / 1000 == milli.round() as i64 / 1000;
                     if !actual.feed_milli.is_some_and(as_planned) {
                         out.note(at, Severity::Error, "Feed differs from planned limit")
                     }
@@ -1370,11 +1327,10 @@ impl Plan {
                     }
                 }),
                 firmware: firmware.of_paths(),
-                max_flow_milli: self.planning.machine.speed.max_flow_milli,
                 has_acceleration: controller.is_some(),
             });
         // Without acceleration there are no limits to check.
-        let mut keys = vec![MaxFlow, DefaultAccel];
+        let mut keys = vec![DefaultAccel];
         if written.is_some() {
             keys.extend([
                 HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance, RetractSpeed,

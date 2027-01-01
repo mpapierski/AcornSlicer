@@ -1,5 +1,5 @@
 //! Lines of the motion body. A line covers one command, or all moves of an arc.
-use super::{Emit, Gcode, GcodeStyle, xyz};
+use super::{Emit, Gcode};
 use crate::{Axes, Command, CommandStream, Curve, FilamentMapping, Position};
 use pipeline::Result;
 use std::fmt::Write;
@@ -13,11 +13,6 @@ pub(super) struct Lines<'a> {
     /// The next command and move.
     step: usize,
     at: usize,
-    position: Position,
-    /// Deposition rounding error. Each retract/prime pair remains exactly balanced, even
-    /// across many short segments.
-    residual: f64,
-    max_filament_s: f64,
     /// In whole mm/min, as last written. Studio does not look at the decimals.
     feed: Option<i64>,
     wiping: bool,
@@ -44,25 +39,6 @@ impl Line<'_> {
             }
         }
     }
-
-    fn label(&self) -> &'static str {
-        match self.command {
-            Command::Wipe { .. } => "wipe",
-            Command::Travel { .. } => "travel",
-            Command::Extrude { .. } => "extrude",
-            Command::Retract { .. } => "retract",
-            Command::Prime { .. } => "prime",
-        }
-    }
-}
-
-/// Millimetres of filament, with as many decimals as it takes.
-fn filament(nm: u64) -> String {
-    if nm.is_multiple_of(1000) {
-        format!("{}.{:03}", nm / 1_000_000, nm / 1000 % 1000)
-    } else {
-        format!("{}.{:06}", nm / 1_000_000, nm % 1_000_000)
-    }
 }
 
 fn destination(command: Command) -> Option<Position> {
@@ -73,13 +49,7 @@ fn destination(command: Command) -> Option<Position> {
 }
 
 impl<'a> Lines<'a> {
-    pub fn new(
-        emit: &'a Emit,
-        stream: &'a CommandStream,
-        mapping: &'a FilamentMapping,
-        position: Position,
-    ) -> Self {
-        let max_filament_s = mapping.length_mm(f64::from(emit.max_flow_milli) / 1000.);
+    pub fn new(emit: &'a Emit, stream: &'a CommandStream, mapping: &'a FilamentMapping) -> Self {
         Self {
             emit,
             stream,
@@ -87,9 +57,6 @@ impl<'a> Lines<'a> {
             curves: stream.notation.curves.iter().peekable(),
             step: 0,
             at: 0,
-            position,
-            residual: 0.,
-            max_filament_s,
             feed: None,
             wiping: false,
         }
@@ -102,9 +69,7 @@ impl<'a> Lines<'a> {
         if destination(command).is_none() {
             return Ok(Some(line));
         }
-        if let Some(&axes) = self.stream.notation.axes.get(self.at) {
-            line.axes = axes;
-        }
+        line.axes = *self.stream.notation.axes.get(self.at).ok_or("A move without a notation")?;
         line.curve = self.curves.next_if(|curve| curve.moves.start == self.at);
         line.moves = line.curve.map_or(1, |curve| curve.moves.len());
         self.at += line.moves;
@@ -138,9 +103,6 @@ impl<'a> Lines<'a> {
 
     /// What stands before an extrusion, and before its acceleration.
     pub fn introduce(&mut self, line: &Line, code: &mut Gcode) {
-        if !self.stream.notation.is_terse() {
-            return;
-        }
         let wipes = matches!(line.command, Command::Wipe { .. });
         if std::mem::replace(&mut self.wiping, wipes) != wipes {
             let mark = if wipes { "; WIPE_START" } else { "; WIPE_END" };
@@ -155,6 +117,7 @@ impl<'a> Lines<'a> {
         }
     }
 
+    /// As Studio writes it: what changes, without zeros at the ends.
     pub fn write(&mut self, line: &Line, code: &mut Gcode) -> Result<()> {
         let feed = line.feed_mm_s();
         if !feed.is_finite() || feed <= 0. {
@@ -165,21 +128,6 @@ impl<'a> Lines<'a> {
         {
             return Err("Extrusion requires positive finite filament length".into());
         }
-        if self.stream.notation.is_terse() {
-            self.terse(line, code)?;
-        } else {
-            self.full(line, code)?;
-        }
-        if self.emit.style == GcodeStyle::Annotated {
-            write!(code.text, " ; {}", line.label()).unwrap();
-        }
-        code.end_line();
-        self.position = destination(line.command).unwrap_or(self.position);
-        Ok(())
-    }
-
-    /// As Studio writes it: what changes, without zeros at the ends.
-    fn terse(&mut self, line: &Line, code: &mut Gcode) -> Result<()> {
         let mm = |um: i64| um as f64 / 1000.;
         let length = |axis, um: i64| Word(axis, mm(um), 3);
         if let Some(to) = destination(line.command) {
@@ -222,49 +170,7 @@ impl<'a> Lines<'a> {
         if let Some(feed) = self.new_feed(line) {
             write!(code.text, "{feed}").unwrap();
         }
-        Ok(())
-    }
-
-    fn full(&mut self, line: &Line, code: &mut Gcode) -> Result<()> {
-        let mut feed = line.feed_mm_s();
-        code.text.push_str("G1");
-        if let Some(to) = destination(line.command) {
-            code.motion_lines.push(code.line_count());
-            xyz(&mut code.text, self.emit.machine_position(to)?);
-            if matches!(line.command, Command::Extrude { .. }) {
-                let amount = line.filament_mm + self.residual;
-                let rounded = (amount * 1e6).round() / 1e6;
-                self.residual = amount - rounded;
-                // Avoid a negative zero when the previous segment rounded up.
-                write!(code.text, " E{:.6}", if rounded == 0. { 0. } else { rounded }).unwrap();
-                // Quantizing E can raise flow above the material
-                // ceiling, particularly on very short segments.
-                if rounded > 0. {
-                    let from = self.position;
-                    let length = (0..3)
-                        .map(|k| (to[k].abs_diff(from[k]) as f64).powi(2))
-                        .sum::<f64>()
-                        .sqrt()
-                        / 1000.;
-                    feed = feed.min(self.max_filament_s * length / rounded);
-                }
-            }
-        }
-        match line.command {
-            Command::Wipe { distance_nm, .. } | Command::Retract { distance_nm, .. } => {
-                write!(code.text, " E-{}", filament(distance_nm)).unwrap();
-            }
-            Command::Prime { distance_nm, .. } => {
-                write!(code.text, " E{}", filament(distance_nm)).unwrap();
-            }
-            Command::Travel { .. } | Command::Extrude { .. } => {}
-        }
-        // F is in mm/min. Round down so a decimal cannot raise a limit.
-        let f = (feed * 60_000.).floor() / 1000.;
-        if !f.is_finite() || f <= 0. {
-            return Err("Feed outside G-code precision range".into());
-        }
-        write!(code.text, " F{f}").unwrap();
+        code.end_line();
         Ok(())
     }
 }

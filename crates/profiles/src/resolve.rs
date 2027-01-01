@@ -423,7 +423,6 @@ impl Registry {
                     retraction,
                     extrusion: m.extrusion,
                 },
-                ..Default::default()
             },
         };
         let mut origins = BTreeMap::new();

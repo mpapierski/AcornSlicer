@@ -124,13 +124,6 @@ impl Default for Firmware {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum GcodeStyle {
-    #[default]
-    Plain,
-    Annotated,
-}
-
 #[derive(Clone, Default, Hash)]
 pub struct Gcode {
     text: String,
@@ -307,7 +300,6 @@ fn xyz(out: &mut String, position: Position) {
 
 #[derive(Clone, Copy, Hash)]
 pub(crate) struct Emit {
-    pub style: GcodeStyle,
     pub firmware: Firmware,
     max_flow_milli: u32,
 }
@@ -315,7 +307,6 @@ pub(crate) struct Emit {
 impl Emit {
     pub fn planned(p: &crate::Planning) -> Self {
         Self {
-            style: p.gcode,
             firmware: p.job.firmware.of_paths(),
             max_flow_milli: p.machine.speed.max_flow_milli,
         }
@@ -333,10 +324,7 @@ impl Stage for Emit {
     type Output = Gcode;
     const NAME: &'static str = "G-code";
     fn settings(&self) -> String {
-        format!(
-            "{:?} · {:?} · absolute XYZ · relative linear E",
-            self.firmware.dialect, self.style
-        )
+        format!("{:?} · absolute XYZ · relative linear E", self.firmware.dialect)
     }
     fn run(&self, (job, mapping): &Self::Input) -> Result<Gcode> {
         self.lower(&job.body, &job.events, mapping)
@@ -436,41 +424,6 @@ impl VendorMotion<'_> {
         }
     }
 }
-impl Firmware {
-    /// Lower an existing job without evaluating any upstream stages.
-    /// Unsupported jobs return diagnostics and an empty listing.
-    pub fn emit(
-        self,
-        job: &PrintJob,
-        mapping: &FilamentMapping,
-        style: GcodeStyle,
-        speed: &crate::SpeedSettings,
-    ) -> Result<Gcode> {
-        Emit {
-            firmware: self,
-            style,
-            max_flow_milli: speed.max_flow_milli,
-        }
-        .lower(&job.body, &job.events, mapping)
-    }
-}
-
-impl GcodeStyle {
-    /// Low-level motion-body formatter for callers with an assumed start.
-    pub fn emit(
-        &self,
-        stream: &CommandStream,
-        mapping: &FilamentMapping,
-        speed: &crate::SpeedSettings,
-    ) -> Result<Gcode> {
-        Emit {
-            style: *self,
-            firmware: Firmware::default(),
-            max_flow_milli: speed.max_flow_milli,
-        }
-        .lower(stream, &[], mapping)
-    }
-}
 
 impl Emit {
     fn machine_position(&self, mut p: Position) -> Result<Position> {
@@ -493,9 +446,6 @@ impl Emit {
         let mut line = |s: &str| {
             code.event_lines.push((code.line_count(), index));
             code.text.push_str(s);
-            if self.style == GcodeStyle::Annotated {
-                write!(code.text, " ; {:?} · {}", event.phase, event.action.description()).unwrap();
-            }
             code.end_line();
         };
         use JobAction::*;
@@ -570,7 +520,9 @@ impl Emit {
         if stream.steps.is_empty() {
             return Ok(code);
         }
-        let start = stream.start.ok_or("Missing motion body start position")?;
+        if stream.start.is_none() {
+            return Err("Missing motion body start position".into());
+        }
         if self.max_flow_milli == 0 {
             return Err("Maximum volumetric flow must be positive".into());
         }
@@ -581,39 +533,24 @@ impl Emit {
         let count = stream.steps.len();
         code.line_ends.reserve(count + 5);
         code.motion_lines.reserve(count);
-        // Most motion lines have three coordinates, a feed and optional E.
-        code.text.reserve(
-            count
-                * if self.style == GcodeStyle::Annotated {
-                    60
-                } else {
-                    50
-                },
-        );
-        if events.is_empty() {
-            code.text.push_str("; Inspection only - incomplete print job");
-            code.end_line();
-            code.text.push_str("; Assumed start");
-            xyz(&mut code.text, start);
-        } else {
-            write!(
-                code.text,
-                "; Inspection only - generic {:?} job, do not print",
-                self.firmware.dialect
-            )
-            .unwrap();
-        }
+        code.text.reserve(count * 50);
+        write!(
+            code.text,
+            "; Inspection only - generic {:?} job, do not print",
+            self.firmware.dialect
+        )
+        .unwrap();
         code.end_line();
         code.body_modes(self.firmware.dialect);
         let mut events = events.iter().enumerate().peekable();
-        let mut lines = Lines::new(self, stream, mapping, start);
+        let mut lines = Lines::new(self, stream, mapping);
         while let Some(line) = lines.next()? {
             let at = code.motion_lines.len();
             while let Some((i, event)) = events.next_if(|(_, event)| event.before_move == at) {
                 let from = code.text.len();
                 self.event(&mut code, i, event, mapping)?;
                 // Only motion leaves another feed behind.
-                if !stream.notation.is_terse() || moves(&code.text[from..]) {
+                if moves(&code.text[from..]) {
                     lines.forget_feed();
                 }
             }
@@ -665,12 +602,6 @@ mod tests {
         assert_eq!(r.checks().unwrap().errors(), 0);
         let audit = r.flow_audit().unwrap();
         assert!(audit.peak_encoded_flow_micros <= 3_010_000 && audit.peak_encoded_flow_micros > 3_000_000);
-        let direct = o
-            .job
-            .firmware
-            .emit(&r.job, &r.machine.filament.mapping, o.gcode, &o.machine.speed)
-            .unwrap();
-        assert_eq!(direct.as_str(), r.gcode.as_str());
 
         // A material that takes less.
         let mut less = plan();
@@ -689,6 +620,23 @@ mod tests {
         let issues = &bad.flow_audit().unwrap().issues;
         assert!(issues.iter().any(|e| e.message.contains("Cumulative E")));
         assert!(bad.checks().unwrap().errors() > 0);
+    }
+
+    #[test]
+    fn no_listing_for_impossible_commands() {
+        use crate::{Axes, Command, Notation};
+        let emit = Emit::planned(&crate::Planning::default());
+        let mapping = FilamentMapping::new(2_000_000).unwrap();
+        let lower = |start, command| {
+            let notation = Artifact::new(Notation { axes: vec![Axes::Xyz], ..Notation::default() });
+            emit.lower(&CommandStream { start, steps: vec![command], notation }, &[], &mapping)
+        };
+        let extrude = |volume_mm3| Command::Extrude { to: [1000, 0, 200], feed_mm_s: 1., volume_mm3 };
+        let listing = lower(Some([0; 3]), extrude(0.01)).unwrap();
+        assert!(listing.as_str().ends_with("G1 F60\nG1 X1 Y0 Z.2 E.00318\n"), "{}", listing.as_str());
+        assert!(lower(None, extrude(0.01)).is_err());
+        assert!(lower(Some([0; 3]), extrude(f64::NAN)).is_err());
+        assert!(lower(Some([0; 3]), Command::Travel { to: [0; 3], feed_mm_s: 0. }).is_err());
     }
 
     #[test]

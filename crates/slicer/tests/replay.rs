@@ -1,6 +1,6 @@
 use mesh::{Mesh, Plate};
 use slicer::{
-    Dialect, GcodeStyle, Planning, Report, Sequence, Slicer,
+    Dialect, Planning, Report, Sequence, Slicer,
     procedures::{FirmwarePolicy, Procedure, Procedures},
     replay::Severity,
 };
@@ -77,7 +77,6 @@ fn round_trip_both_print_orders_and_dialects_at_shifted_origin() {
         for dialect in [Dialect::Marlin, Dialect::Klipper] {
             let mut options = Planning {
                 sequence,
-                gcode: GcodeStyle::Annotated,
                 ..planning()
             };
             options.job.firmware.dialect = dialect;

@@ -91,19 +91,12 @@ pub struct Curve {
 /// How the moves of a plan are written.
 #[derive(Default, Hash)]
 pub struct Notation {
-    /// Coordinates on the line of each move. Without any, every line has all of them, with
-    /// all their decimals and its own feed.
+    /// Coordinates on the line of each move. Lines leave out what does not change.
     pub axes: Vec<Axes>,
     pub curves: Vec<Curve>,
 }
 
 impl Notation {
-    /// Whether lines leave out what they do not change, as Studio's do.
-    #[must_use]
-    pub fn is_terse(&self) -> bool {
-        !self.axes.is_empty()
-    }
-
     pub(crate) fn bytes(&self) -> usize {
         self.axes.capacity() * size_of::<Axes>() + self.curves.capacity() * size_of::<Curve>()
     }
@@ -138,7 +131,7 @@ impl Stage for BuildCommands {
         if feeds.0.len() != n || extrusion.deposits.len() != n {
             return Err("Command inputs disagree on move count".into());
         }
-        if notation.is_terse() && notation.axes.len() != n {
+        if notation.axes.len() != n {
             return Err("The notation does not cover every move".into());
         }
         let mut wipes = retraction.wipes.iter().peekable();

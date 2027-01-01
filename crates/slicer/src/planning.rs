@@ -45,7 +45,6 @@ pub struct Planning {
     pub wipe: crate::WipeSettings,
     pub machine: crate::MachineSettings,
     pub profile: crate::MachineProfile,
-    pub gcode: crate::GcodeStyle,
     /// Between a raft and the object. Studio also counts on it below an object that starts above
     /// the bed without a raft. Less than zero for one that is rounded to whole layers, which can
     /// depend on a fraction of a micrometre.
@@ -86,7 +85,6 @@ impl Default for Planning {
             wipe: Default::default(),
             machine: Default::default(),
             profile: Default::default(),
-            gcode: Default::default(),
             raft_gap_nm: 100_000,
         }
     }

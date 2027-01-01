@@ -1,7 +1,6 @@
 use mesh::{Mesh, Plate};
 use slicer::{
-    Command, CommandStream, Curves, FilamentMapping, GcodeStyle, HopStrategy, JobAction, MachineStep,
-    MoveKind, Planning, Report, Sequence, Slicer,
+    Command, Curves, HopStrategy, JobAction, MachineStep, MoveKind, Planning, Report, Sequence, Slicer,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -52,10 +51,7 @@ fn check_body(report: &Report) {
     let events = &report.job.events;
     let position = events.iter().position(|e| matches!(e.action, JobAction::Position { .. })).unwrap();
     let positioning = code.line_for_event(position).unwrap();
-    assert_eq!(
-        lines[positioning].split(" ; ").next().unwrap(),
-        format!("G1 X{x:.3} Y{y:.3} Z{z:.3} F300")
-    );
+    assert_eq!(lines[positioning], format!("G1 X{x:.3} Y{y:.3} Z{z:.3} F300"));
     assert_eq!(lines[1..4], ["G21", "G90", "M83"]);
     assert!((0..=positioning).all(|line| code.move_for_line(line).is_none()));
     assert_eq!(machine.print.start, report.commands.start);
@@ -81,8 +77,7 @@ fn check_body(report: &Report) {
     for line in of_moves {
         let text = lines[line];
         assert_eq!(code.line(line), Some(text));
-        let (body, comment) = text.split_once(" ; ").unwrap_or((text, ""));
-        let mut words = body.split_whitespace();
+        let mut words = text.split_whitespace();
         assert_eq!(words.next(), Some("G1"), "{text}");
         let mut axes = [None; 3];
         let (mut e, mut f) = (None, None);
@@ -106,7 +101,7 @@ fn check_body(report: &Report) {
         }
         let (ordinal, step) = steps.next().unwrap();
         assert_eq!(code.move_for_line(line), Some(index));
-        let expected = match step {
+        match step {
             MachineStep::Filament(event) => {
                 pulls += 1;
                 assert_eq!(axes, [None; 3]);
@@ -115,7 +110,6 @@ fn check_body(report: &Report) {
                 assert_eq!(feed, f64::from(event.speed_mm_s) * 60.);
                 assert_eq!(e.unwrap(), event.delta_nm as f64 / 1e6);
                 net_e += e.unwrap();
-                if event.delta_nm < 0 { "retract" } else { "prime" }
             }
             MachineStep::Motion { movement, deposit, filament_mm, rate, motion, .. } => {
                 assert_eq!(code.line_for_move(index), Some(line));
@@ -131,7 +125,6 @@ fn check_body(report: &Report) {
                 index += 1;
                 if movement.kind == MoveKind::Travel {
                     assert_eq!(e, None);
-                    "travel"
                 } else {
                     let Command::Extrude { volume_mm3, .. } = report.commands.steps[ordinal] else {
                         panic!("expected volumetric extrusion at step {ordinal}")
@@ -146,13 +139,8 @@ fn check_body(report: &Report) {
                     assert!(flow <= speeds.speed.max_flow_mm3_s(), "{text}: {flow} mm³/s");
                     deposited += e;
                     assert_eq!(net_e, 0.);
-                    "extrude"
                 }
             }
-        };
-        match report.plan.planning.gcode {
-            GcodeStyle::Annotated => assert_eq!(comment, expected),
-            GcodeStyle::Plain => assert_eq!(comment, ""),
         }
     }
     assert!(steps.next().is_none());
@@ -167,7 +155,7 @@ fn check_body(report: &Report) {
 fn diameter_edits_only_change_deposited_e_and_material_totals() {
     let s = Slicer::default();
     let plate = fixture();
-    let mut options = Planning { gcode: GcodeStyle::Annotated, ..settings() };
+    let mut options = settings();
     options.profile.axes.velocity_mm_s = [30, 60, 3];
     let initial = preview(&s, &plate, options);
     check_body(&initial);
@@ -204,7 +192,8 @@ fn diameter_edits_only_change_deposited_e_and_material_totals() {
             initial.gcode.move_for_line(line),
             changed.gcode.move_for_line(line)
         );
-        if before.ends_with("; extrude")
+        let extrudes = before.starts_with("G1 X") && before.contains(" E");
+        if extrudes
             || initial
                 .gcode
                 .event_for_line(line)
@@ -235,35 +224,29 @@ fn round_trip_both_schedules_including_lifts_and_filament_only_lines() {
     let s = Slicer::default();
     let plate = fixture();
     for sequence in [Sequence::ByLayer, Sequence::ByObject] {
-        for gcode in [GcodeStyle::Plain, GcodeStyle::Annotated] {
-            let mut options = Planning { sequence, gcode, ..settings() };
-            options.machine.speed.max_flow_milli = 3010;
-            options.profile.axes.velocity_mm_s = [30, 60, 3];
-            let report = preview(&s, &plate, options);
-            assert!(!report.machine.validation.warnings.is_empty());
-            assert!(report.gcode.as_str().contains("X-."));
-            check_body(&report);
-        }
+        let mut options = Planning { sequence, ..settings() };
+        options.machine.speed.max_flow_milli = 3010;
+        options.profile.axes.velocity_mm_s = [30, 60, 3];
+        let report = preview(&s, &plate, options);
+        assert!(!report.machine.validation.warnings.is_empty());
+        assert!(report.gcode.as_str().contains("X-."));
+        check_body(&report);
     }
 }
 
 #[test]
-fn formatting_timing_and_validation_do_not_invalidate_the_motion_body() {
+fn timing_and_validation_do_not_invalidate_the_motion_body() {
     let s = Slicer::default();
     let plate = fixture();
     let mut options = settings();
     let base = preview(&s, &plate, options);
-    options.gcode = GcodeStyle::Annotated;
-    let annotated = preview(&s, &plate, options);
-    assert_eq!(ran(&annotated), BTreeSet::from(["G-code"]));
-    assert_ne!(annotated.gcode.fingerprint(), base.gcode.fingerprint());
     assert_eq!(
-        annotated.event(&annotated.plan.gcode).unwrap().input,
+        base.event(&base.plan.gcode).unwrap().input,
         slicer::Fingerprint::of(&(&base.job, &base.machine.filament.mapping))
     );
     let times =
         BTreeSet::from(["Cooled motion", "Cooling", "Estimate", "Layer times", "Motion limits", "Timing"]);
-    let mut before = annotated.run.value.seconds();
+    let mut before = base.run.value.seconds();
     for limits in [[120; 3], [10; 3]] {
         options.profile.axes.acceleration_mm_s2 = [120, 120, 20];
         options.profile.axes.velocity_mm_s = limits;
@@ -271,7 +254,7 @@ fn formatting_timing_and_validation_do_not_invalidate_the_motion_body() {
         assert_eq!(ran(&slower), times);
         assert!(slower.run.value.seconds() > before);
         before = slower.run.value.seconds();
-        assert_eq!(slower.gcode.fingerprint(), annotated.gcode.fingerprint());
+        assert_eq!(slower.gcode.fingerprint(), base.gcode.fingerprint());
     }
     options.profile.build_height_um = 800;
     let invalid = preview(&s, &plate, options);
@@ -305,16 +288,6 @@ fn geometry_commands_gcode_and_checks_can_be_requested_independently() {
     assert!(job.output(&plan.filament).is_none());
     assert!(job.output(&plan.cooling).is_some());
     let body = s.engine.evaluate(&plan.gcode, &stop).unwrap();
-    let mapping = &body.output(&plan.filament).unwrap().mapping;
-    let manual = slicer::Firmware::default()
-        .emit(
-            &job.value,
-            mapping,
-            GcodeStyle::Plain,
-            &plan.planning.machine.speed,
-        )
-        .unwrap();
-    assert_eq!(manual.as_str(), body.value.as_str());
     assert_eq!(body.stats(&plan.commands.node).reused, 1);
     assert!(body.output(&plan.filament).is_some());
     assert!(body.output(&plan.timing).is_none());
@@ -331,49 +304,3 @@ fn geometry_commands_gcode_and_checks_can_be_requested_independently() {
     assert_eq!(empty.gcode.move_for_line(0), None);
 }
 
-#[test]
-fn small_relative_extrusions_carry_rounding_and_invalid_commands_fail() {
-    let mapping = FilamentMapping::new(2_000_000).unwrap();
-    let mut body = CommandStream {
-        start: Some([-1, 0, 100]),
-        steps: (0..1000)
-            .map(|x| Command::Extrude {
-                to: [x, 0, 100],
-                feed_mm_s: 15.,
-                volume_mm3: 0.0000014 * std::f64::consts::PI,
-            })
-            .collect(),
-        notation: Default::default(),
-    };
-    let code = GcodeStyle::Plain
-        .emit(&body, &mapping, &Default::default())
-        .unwrap();
-    assert_eq!(code.line(1), Some("; Assumed start X-0.001 Y0.000 Z0.100"));
-    assert_eq!(code.as_str().matches("E0.000002 ").count(), 400);
-    assert_eq!(code.as_str().matches("E0.000001 ").count(), 600);
-    body.steps[0] = Command::Travel {
-        to: [0; 3],
-        feed_mm_s: 0.,
-    };
-    assert!(
-        GcodeStyle::Plain
-            .emit(&body, &mapping, &Default::default())
-            .is_err()
-    );
-    body.steps[0] = Command::Extrude {
-        to: [0; 3],
-        feed_mm_s: 1.,
-        volume_mm3: f64::NAN,
-    };
-    assert!(
-        GcodeStyle::Plain
-            .emit(&body, &mapping, &Default::default())
-            .is_err()
-    );
-    body.start = None;
-    assert!(
-        GcodeStyle::Plain
-            .emit(&body, &mapping, &Default::default())
-            .is_err()
-    );
-}

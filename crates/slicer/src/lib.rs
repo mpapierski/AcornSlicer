@@ -28,7 +28,7 @@ pub use cooling::{
 mod gcode;
 pub mod replay;
 pub use gcode::{
-    Dialect, Firmware, Frame, Gcode, GcodeStyle, PrintTime, PrinterLine, ProcedureLine, ProgressUpdate,
+    Dialect, Firmware, Frame, Gcode, PrintTime, PrinterLine, ProcedureLine, ProgressUpdate,
     ViewerTags,
 };
 mod layout;

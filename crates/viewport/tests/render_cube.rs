@@ -401,12 +401,12 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     assert!(low_accel == render(6, options, ColorMode::Speed));
     options.sequence = slicer::Sequence::ByObject;
     // Some strokes run the other way, which can move the edge of a pixel on some GPUs.
-    let by_object = render(8, options, ColorMode::Requested);
+    let by_object = render(7, options, ColorMode::Requested);
     let moved = requested.chunks(4).zip(by_object.chunks(4)).filter(|(a, b)| a != b).count();
     assert!(moved < 8, "the same layers must appear on both objects: {moved} pixels differ");
-    let extrusion = render(9, options, ColorMode::Extrusion);
+    let extrusion = render(8, options, ColorMode::Extrusion);
     options.machine.extrusion.filament_diameter_nm = 2_850_000;
-    assert!(extrusion == render(10, options, ColorMode::Extrusion),
+    assert!(extrusion == render(9, options, ColorMode::Extrusion),
         "a common filament area cancels in the normalized extrusion colors");
 }
 
