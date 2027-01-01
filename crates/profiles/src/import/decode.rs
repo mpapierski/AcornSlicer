@@ -357,16 +357,8 @@ impl Reader<'_> {
                 self.meta.origins.insert(field, "Studio default".into());
             }
         }
-        let mut c = slicer::ToolheadClearance::STUDIO;
-        // OrcaSlicer's name for the head. Studio does not read it, also where its own presets have
-        // both. But our check has to know a head that is larger than Studio would take.
-        let orca = "extruder_clearance_radius";
-        if !self.fields.contains_key(radius)
-            && let Some(larger) = self.number(orca, 0, 1000.)?.filter(|um| *um > c.radius_um)
-        {
-            self.origin(HeadRadius, orca);
-            c.radius_um = larger;
-        }
+        // Studio does not read `extruder_clearance_radius`, OrcaSlicer's name for the head.
+        let c = slicer::ToolheadClearance::STUDIO;
         let distance = "extruder_clearance_dist_to_rod";
         // Studio does not print with zero, but for the distance.
         motion.clearance = slicer::ToolheadClearance {

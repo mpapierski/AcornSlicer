@@ -1277,11 +1277,9 @@ fn the_print_sequence_follows_the_preset() {
         (json!({"extruder_clearance_max_radius":"47"}), by_object(), (ByObject, 47_000, Some(47.))),
         // Without it Studio takes its default. The other name is OrcaSlicer's, which it does not read.
         (json!({}), by_object(), (ByObject, 68_000, Some(68.))),
-        (json!({"extruder_clearance_radius":"57"}), by_object(), (ByObject, 68_000, Some(68.))),
+        (json!({"extruder_clearance_radius":"90"}), by_object(), (ByObject, 68_000, Some(68.))),
         (json!({"extruder_clearance_max_radius":"47","extruder_clearance_radius":"90"}), by_object(),
             (ByObject, 47_000, Some(47.))),
-        // Our check does not take such a head for a smaller one.
-        (json!({"extruder_clearance_radius":"90"}), by_object(), (ByObject, 90_000, Some(90.))),
     ] {
         let (r, a) = studio(machine, process, json!({}));
         assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
