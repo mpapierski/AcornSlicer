@@ -471,7 +471,7 @@ fn the_print_sequence_has_a_source_if_there_are_several_objects() {
     assert_eq!(sources(&alone, StudioOrder, &job), [""; 0]);
     plate.duplicate(plate.objects()[0].id).unwrap();
     let r = slice(&engine, &plate, &standard(), &Local::new());
-    for card in [StudioOrder, Schedule, Validation] {
+    for card in [StudioOrder, Validation] {
         assert_eq!(sources(&r, card, &job), [format!("Print sequence by layer · {}", job.process.name)]);
     }
     job.overrides.sequence = Some(slicer::Sequence::ByLayer);

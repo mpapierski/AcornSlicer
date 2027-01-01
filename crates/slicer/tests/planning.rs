@@ -233,7 +233,7 @@ fn translation_and_undo_reuse_local_order_and_visits() {
     for stage in moved.plan.branches.iter().flat_map(|b| &b.studio_stages) {
         assert_eq!(moved.run.stats(stage).computed, 0, "{}", stage.name);
     }
-    assert!(!ran(&moved).contains("Schedule"));
+    assert_eq!(schedule(&moved), schedule(&original));
     let least = |r: &Report| r.machine.print.moves.iter().map(|m| m.to[0]).min().unwrap();
     // The middle of a line of 0.45 mm at the edge.
     assert_eq!([&original, &moved].map(least), [1250 + 225, -750 + 225]);

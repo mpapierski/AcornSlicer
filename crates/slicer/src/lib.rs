@@ -1049,8 +1049,7 @@ impl Slicer {
             branches.push(branch);
             ordered.push(paths);
         }
-        let schedule = planning::schedule(&branches, &route, planning.sequence);
-        reads.switches(&schedule.node, &[Switch::PrintSequence]);
+        let schedule = planning::schedule(&branches, &route);
         let assembled = Port::gather(ordered).zip(&placements).then(Assemble {
             heights,
             count: branches.len(),

@@ -238,22 +238,20 @@ pub struct Visit {
 }
 pub type Schedule = Vec<Visit>;
 
-/// The layers of the objects in the order of printing. It depends on which of them print
-/// something, and on the route of the nozzle where that decides.
+/// The layers of the objects in the order of printing, as the route of the nozzle has them, but
+/// without those that print nothing.
 pub(crate) fn schedule(
     branches: &[crate::Branch],
     route: &crate::native::RouteBranch,
-    sequence: Sequence,
 ) -> Port<Schedule> {
     let orders = Port::gather(branches.iter().map(|b| b.order.all()).collect());
-    let visits = orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
+    orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
         let visits = layers.iter().flat_map(|printed| {
             let layer = printed.step.layer;
             printed.order.iter().map(move |&slot| Visit { slot, layer })
         });
         visits.filter(|visit| !stacks[visit.slot][visit.layer.0].is_empty()).collect()
-    });
-    visits.then(sequence)
+    })
 }
 
 /// The material of each deposit of the plate, in the order of printing.
@@ -279,31 +277,6 @@ impl Sequence {
         let first = schedule.partition_point(|&v| self.key(v) < self.key(visit));
         let mut near = schedule[first..].iter().take_while(|&&v| self.key(v) == self.key(visit));
         near.position(|&v| v == visit).map(|i| first + i)
-    }
-}
-
-impl Stage for Sequence {
-    type Input = Schedule;
-    type Output = Schedule;
-    const NAME: &'static str = "Schedule";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
-        match self {
-            Self::ByLayer => "By layer · every object at each height",
-            Self::ByObject => "By object · finish each in plate order",
-        }
-        .into()
-    }
-    fn run(&self, visits: &Schedule) -> Result<Schedule> {
-        // The visits come object by object or in the order of printing, with ascending layers.
-        let mut order = visits.clone();
-        if *self == Self::ByLayer {
-            order.sort_by_key(|&v| self.key(v));
-        }
-        Ok(order)
-    }
-    fn bytes(schedule: &Schedule) -> usize {
-        schedule.capacity() * size_of::<Visit>()
     }
 }
 

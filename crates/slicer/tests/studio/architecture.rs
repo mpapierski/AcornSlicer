@@ -718,7 +718,7 @@ fn an_object_alone_is_the_same_print_in_any_sequence() {
         let by_layer = slice(Sequence::ByLayer);
         let by_object = slice(Sequence::ByObject);
         let ran: Vec<_> = ran(&by_object).map(|event| event.node.name).collect();
-        assert_eq!(ran, ["Schedule"]);
+        assert_eq!(ran, [""; 0]);
         assert!(by_layer.gcode.as_str() == by_object.gcode.as_str());
     }
 }

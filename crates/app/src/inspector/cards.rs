@@ -234,6 +234,7 @@ pub(super) fn card(r: &Report, b: &Branch, key: Selection, layer: LayerId, previ
             match key {
                 Selection::LayerHeights => card.hint("The mesh gets cut in the middle of each layer."),
                 Selection::StudioFan => card.hint("The fan follows the layer time after the slowdown."),
+                Selection::StudioOrder => of_visits(&mut card, r, b, layer),
                 _ => &mut card,
             };
         }
@@ -433,7 +434,6 @@ fn of_stage_by_key(card: &mut Card, r: &Report, b: &Branch, key: Selection, laye
             let [x, y] = r.plate.objects[slot].offset();
             card.fact("Mesh XY", format!("{u:.5}, {v:.5} mm")).fact("Path XY", format!("{x:.3}, {y:.3} mm"));
         }
-        Selection::Schedule => of_schedule(card, r, b, layer),
         Selection::Deposits => {
             let plan = run.output(&r.plan.deposits).unwrap();
             card.count("Deposits", plan.deposits.len())
@@ -583,19 +583,19 @@ fn of_stage_by_key(card: &mut Card, r: &Report, b: &Branch, key: Selection, laye
     }
 }
 
-fn of_schedule(card: &mut Card, r: &Report, b: &Branch, layer: LayerId) {
+/// When the layer of the object gets printed.
+fn of_visits<'a>(card: &'a mut Card, r: &Report, b: &Branch, layer: LayerId) -> &'a mut Card {
     let visits = r.run.output(&r.plan.schedule).unwrap();
     card.count("Layers with paths", visits.len());
     let slot = r.plate.objects.iter().position(|o| o.id == b.id).unwrap();
     let Some(i) = r.plan.planning.sequence.index_of(visits, slicer::Visit { slot, layer }) else {
-        card.warning("This object has no paths on this layer");
-        return;
+        return card.warning("This object has no paths on this layer");
     };
     let name = |i: Option<usize>| {
         let visit = i.and_then(|i| Some((i + 1, visits.get(i)?)));
         visit.map_or("—".into(), |(n, v)| format!("#{n} · Object {} · Layer {}", v.slot + 1, v.layer.0 + 1))
     };
-    card.fact("Before", name(i.checked_sub(1))).fact("This one", name(Some(i))).fact("After", name(Some(i + 1)));
+    card.fact("Before", name(i.checked_sub(1))).fact("This one", name(Some(i))).fact("After", name(Some(i + 1)))
 }
 
 fn of_islands(card: &mut Card, r: &Report, b: &Branch, layer: LayerId) {

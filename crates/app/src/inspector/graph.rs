@@ -26,7 +26,6 @@ pub(crate) enum Selection {
     Paths,
     Islands,
     Plate,
-    Schedule,
     Deposits,
     StudioTravels,
     Transfers,
@@ -120,7 +119,6 @@ fn sections(r: &Report, b: &Branch, hook: usize) -> Vec<Section> {
     let paths = [Walls, Gaps, SolidPaths, Infill, TopSkin, BottomSkin, InternalBridge, ExternalBridge];
     add("Paths in the view", paths.map(Geometry).map(Some).to_vec());
     add("Moves", vec![
-        Some(Schedule),
         Some(Plate),
         Some(Deposits),
         Some(StudioTravels),
@@ -256,7 +254,6 @@ impl Selection {
                 | StudioOrder
                 | Paths
                 | Islands
-                | Schedule
                 | StudioTravels
                 | StudioSpeeds
         )
@@ -318,7 +315,6 @@ impl Selection {
             Shells => &b.support.mesh.node,
             Islands => &b.support.islands.node,
             Plate => &plan.plate.node,
-            Schedule => &plan.schedule.node,
             Deposits => &plan.deposits.node,
             RetractGaps => &plan.transfer_policy.decisions.node,
             Transfers => &plan.transfers.node,
@@ -932,7 +928,7 @@ mod tests {
             assert_eq!(inputs(Listing), [Gcode]);
             assert_eq!(inputs(Parse), [Gcode, Listing]);
             assert_eq!(inputs(Replay), [Parse]);
-            assert_eq!(inputs(CheckFlow), [Travel, Paths, Schedule, Gcode, Replay]);
+            assert_eq!(inputs(CheckFlow), [Travel, Paths, StudioOrder, Gcode, Replay]);
             // The lines of the printer may follow the last way of each layer.
             for input in [Gcode, Replay, Job, Filament, Travel, CheckFlow, CheckTravel] {
                 assert!(inputs(CheckMoves).contains(&input), "{input:?}");
@@ -1153,7 +1149,7 @@ mod tests {
                 for reader in [StudioBrims, StudioOrder] {
                     assert_eq!(inputs(reader).contains(&Other), n > 1, "{reader:?}");
                 }
-                assert_eq!(inputs(Deposits), [Plate, Schedule]);
+                assert_eq!(inputs(Deposits), [Plate, Paths, StudioOrder]);
                 assert_eq!(inputs(Travel), [Deposits, Transfers]);
                 assert_eq!(inputs(Limits), [Travel]);
                 assert_eq!(inputs(Landings), [Travel]);
@@ -1224,8 +1220,8 @@ mod tests {
         for c in layout(&r).cards {
             let (_, color) = c.key.status(&r, &r.plan.branches[0], LayerId(0));
             let expected = match c.key {
-                StudioOrder | StudioTravels | StudioSpeeds | StudioText | StudioFan | Schedule | Deposits
-                | Transfers | RetractGaps | Travel | Landings | Extrusion | Speed | Retraction | Limits | Kinematics
+                StudioOrder | StudioTravels | StudioSpeeds | StudioText | StudioFan | Deposits | Transfers
+                | RetractGaps | Travel | Landings | Extrusion | Speed | Retraction | Limits | Kinematics
                 | Validation | Timing | Estimate | Commands | Job | LayerTimes | Lifecycle | Cooling | Thermal
                 | Gcode => 0xffbd70,
                 _ => 0x65d79c,
