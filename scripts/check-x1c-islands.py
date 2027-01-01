@@ -13,9 +13,10 @@ on a layer starts in the air or reaches too far out, or if a line is over air fo
 warn of bridges whose lines end in the air. This measures the same from the lines in the listing, so
 that it tells whether those checks are right: exports.txt of studio_parity has what they say to the
 parts of the corpus. An island that got no line at all is not in a listing, so this cannot find it.
-Fails if something would block the export.
+Only what continues above it is then in the air. Fails if something would block the export.
 """
 import argparse, math, pathlib, sys, zipfile
+from typing import NamedTuple
 
 import numpy as np
 import shapely as sh
@@ -24,6 +25,21 @@ import shapely as sh
 REACH = 3
 LONGEST = {"wall": 19, "fill": 14}
 BRIDGES = "Bridge", "Internal bridge"
+# Heights are rounded in the listing.
+ROUNDED = 0.001
+
+
+class Line(NamedTuple):
+    path: sh.LineString
+    width: float
+    role: str
+    bottom: float
+    top: float
+
+
+def columns(lines):
+    """Each field of the lines as an array."""
+    return Line(*(np.array(column) for column in zip(*lines)))
 
 
 def arc(start, end, words, ccw):
@@ -44,10 +60,10 @@ def arc(start, end, words, ccw):
 
 
 def layers(text):
-    """The lines of each layer, with width and role: from the first layer on to the end of the model."""
+    """The lines of each layer, from the first one on to the end of the model."""
     lines = None
     xy = (None, None)
-    width = role = None
+    z = width = height = role = None
     absolute = relative_e = False
     for command in text.splitlines():
         if command == "; CHANGE_LAYER":
@@ -62,6 +78,10 @@ def layers(text):
                 return
         if command.startswith("; LINE_WIDTH: "):
             width = float(command.removeprefix("; LINE_WIDTH: "))
+        # After a layer change this is the way up from the layer before, however far that is. If the
+        # lines are not as thick, their own height follows.
+        if command.startswith("; LAYER_HEIGHT: "):
+            height = float(command.removeprefix("; LAYER_HEIGHT: "))
         parts = command.partition(";")[0].split()
         if not parts:
             continue
@@ -74,26 +94,29 @@ def layers(text):
             if lines is not None and code in ("G20", "G18", "G19", "G92", "G90.1"):
                 raise ValueError(f"Cannot read {command}")
             continue
-        words = {w[0]: float(w[1:]) for w in parts[1:] if w[0] in "XYIJER" and len(w) > 1}
+        words = {w[0]: float(w[1:]) for w in parts[1:] if w[0] in "XYZIJER" and len(w) > 1}
         end = tuple(words.get(axis, xy[k]) for k, axis in enumerate("XY"))
         if not absolute:
             if lines is not None:
                 raise ValueError("Relative X and Y in the model")
-            xy = (None, None)
+            xy, z = (None, None), None
             continue
+        z = words.get("Z", z)
         curved = code in ("G2", "G3")
         if lines is not None and words.get("E", 0) > 0 and (end != xy or curved):
-            if not relative_e or not width or not role or None in xy or None in end:
-                raise ValueError(f"Not known where or how wide {command} prints")
+            if not relative_e or not width or not height or not role or None in (*xy, *end, z):
+                raise ValueError(f"Not known where, how wide or how high {command} prints")
             between = arc(xy, end, words, code == "G3") if curved else ()
-            lines.append((sh.LineString([xy, *between, end]), width, role))
+            # Ironing smooths what the same layer has.
+            if role != "Ironing":
+                lines.append(Line(sh.LineString([xy, *between, end]), width, role, z - height, z))
         xy = end
     raise ValueError("No model, or no end of it")
 
 
 def islands(current, previous):
     """Places of the islands that nothing below touches, and how far the others reach beyond what they touch."""
-    paths, widths = (np.array(column) for column in list(zip(*current))[:2])
+    paths, widths, _, bottoms, _ = columns(current)
     index = sh.STRtree(paths)
 
     def contacts(other, sizes):
@@ -114,8 +137,10 @@ def islands(current, previous):
         if a < b:
             parent[root(a)] = root(b)
     roots = np.array([root(i) for i in range(len(paths))])
-    other, sizes = (np.array(column) for column in list(zip(*previous))[:2])
+    other, sizes, _, _, tops = columns(previous)
     a, b = contacts(other, sizes)
+    touch = tops[a] > bottoms[b] - ROUNDED
+    a, b = a[touch], b[touch]
     detached, reach = [], 0.0
     for island in np.unique(roots):
         lines = paths[roots == island]
@@ -130,8 +155,8 @@ def islands(current, previous):
 
 def longest_over_air(current, previous):
     """Looks every 0.04 mm for something below. Walls that follow each other are one line."""
-    paths, widths, roles = map(np.asarray, zip(*current))
-    other, sizes = (np.array(column) for column in list(zip(*previous))[:2])
+    paths, widths, roles, bottoms, _ = columns(current)
+    other, sizes, _, _, tops = columns(previous)
     length = sh.length(paths)
     counts = np.maximum(1, np.ceil(length / 0.04).astype(int))
     end = counts.cumsum()
@@ -141,6 +166,7 @@ def longest_over_air(current, previous):
     points = sh.line_interpolate_point(paths[ids], fractions, normalized=True)
     a, b = sh.STRtree(other).query(points, predicate="dwithin", distance=(widths[ids] + sizes.max()) / 2)
     near = sh.distance(points[a], other[b]) < (widths[ids[a]] + sizes[b]) / 2 - 1e-8
+    near &= tops[b] > bottoms[ids[a]] - ROUNDED
     contact = np.zeros(len(ids), dtype=bool)
     contact[a[near]] = True
     lengths = np.r_[0, np.cumsum((length / counts)[ids])]
@@ -179,22 +205,24 @@ def bridges_in_the_air(current, previous):
     support = list(previous)
     below = None
     missed = 0
-    for path, width, role in current:
-        if role.lower().endswith("wall"):
-            support.append((path, width, role))
+    for line in current:
+        if line.role.lower().endswith("wall"):
+            support.append(line)
             below = None
-        if role not in BRIDGES:
+        if line.role not in BRIDGES:
             continue
         if below is None:
-            below = np.array([line[0] for line in support])
-            radii = np.array([line[1] for line in support]) / 2
-        ends = (sh.Point(path.coords[end]) for end in (0, -1))
-        missed += any((sh.distance(below, end) - radii).min() >= width / 2 - 1e-8 for end in ends)
+            below = columns(support)
+        touch = below.top > line.bottom - ROUNDED
+        paths, radii = below.path[touch], below.width[touch] / 2
+        ends = (sh.Point(line.path.coords[end]) for end in (0, -1))
+        missed += any((sh.distance(paths, end) - radii).min(initial=np.inf) >= line.width / 2 - 1e-8
+                      for end in ends)
     return missed
 
 
 def examine(path):
-    """What blocks the export, by kind: layer and size. And the moves of bridges that end in the air."""
+    """What blocks the export, by kind: layer, height and size. And the moves of bridges that end in the air."""
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as archive:
             text = archive.read("Metadata/plate_1.gcode").decode()
@@ -204,15 +232,19 @@ def examine(path):
     for number, current in enumerate(layers(text), 1):
         if not current:
             raise ValueError(f"No lines on layer {number}")
-        if previous is not None:
+        # Each of the objects that are printed one after another begins on the bed.
+        if max(line.bottom for line in current) > ROUNDED:
+            if previous is None:
+                raise ValueError("The first layer does not lie on the bed")
+            top = max(line.top for line in current)
             detached, reach = islands(current, previous)
             if detached:
-                found.setdefault("islands in the air", []).append((number, len(detached)))
+                found.setdefault("islands in the air", []).append((number, top, len(detached)))
             if reach > REACH + 1e-8:
-                found.setdefault("mm of reach", []).append((number, reach))
+                found.setdefault("mm of reach", []).append((number, top, reach))
             for kind, length in longest_over_air(current, previous).items():
                 if length > LONGEST[kind]:
-                    found.setdefault(f"mm of a {kind} over air", []).append((number, length))
+                    found.setdefault(f"mm of a {kind} over air", []).append((number, top, length))
             missed += bridges_in_the_air(current, previous)
         previous = current
     return found, missed
@@ -226,9 +258,9 @@ def main():
         found, missed = examine(path)
         blocked += bool(found)
         for what, where in found.items():
-            layer, size = where[0]
+            layer, top, size = where[0]
             more = f", and more on {len(where) - 1} other layers" if len(where) > 1 else ""
-            print(f"{path.stem} · {size:.5g} {what} on layer {layer}{more}", flush=True)
+            print(f"{path.stem} · {size:.5g} {what} on layer {layer} at {top:g} mm{more}", flush=True)
         if missed:
             print(f"{path.stem} · {missed} moves of bridges have an end without support", flush=True)
         if not found and not missed:
