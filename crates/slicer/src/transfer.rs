@@ -90,7 +90,6 @@ pub const SPIRAL_LEGS: usize = 32;
 pub struct WipeMove {
     pub index: usize,
     pub distance_nm: u64,
-    pub length_nm: u64,
 }
 
 /// The travels of a plate, which come all at once.

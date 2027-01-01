@@ -9,7 +9,6 @@ use pipeline::{Artifact, Fingerprint, LayerSchedule, LayerStack, Port, Result, S
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-pub const LINE_WIDTH_UM: i64 = 450;
 const _: () = assert!(mesh::UNITS_PER_MM.get() as i64 == 1000 * geometry::UNITS_PER_UM);
 pub struct Source {
     pub mesh: Arc<Mesh>,
@@ -437,9 +436,9 @@ impl Stage for Cut {
     }
 }
 
-/// The native XY origin in section ticks. Use the complete translation
-/// because rounding a half-micrometre tie depends on its sign. Return it
-/// to the instance transform before rounding the placement once.
+/// Where Studio's object has its origin, in units of the mesh's own XY. Strokes are around it, so
+/// the placement adds it before it rounds, and only once: half a micrometre goes one way or the
+/// other with the sign of the sum.
 #[derive(Clone, Copy, Default, Hash)]
 pub(crate) struct SectionFrame(Point);
 
@@ -465,8 +464,8 @@ impl SectionFrame {
     }
 }
 
-/// Keep sub-µm changes out of downstream cache keys when a consumer only
-/// needs the public outline.
+/// Outlines in whole micrometres, so that what needs no more keeps its results if only finer
+/// digits change.
 #[derive(Hash)]
 pub(crate) struct Quantize;
 impl Stage for Quantize {

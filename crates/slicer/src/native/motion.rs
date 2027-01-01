@@ -906,7 +906,6 @@ impl<'a> Binder<'a> {
             self.now.wipes.push(WipeMove {
                 index: self.now.legs.len() - 1,
                 distance_nm: std::mem::take(&mut self.carried_nm).unsigned_abs(),
-                length_nm: (xy_um(from, to) * 1000.) as u64,
             });
         }
     }

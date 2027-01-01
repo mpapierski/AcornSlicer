@@ -136,7 +136,7 @@ pub struct LineWidths {
 }
 impl Default for LineWidths {
     fn default() -> Self {
-        let width = crate::LINE_WIDTH_UM as u32;
+        let width = 450;
         Self {
             base_um: width,
             first_um: None,
@@ -656,16 +656,6 @@ pub struct Transfer {
     pub(crate) points: Vec<Position>,
 }
 impl Transfer {
-    /// Forced lifts remain ordinary travel even between neighbouring rows.
-    pub fn is_top_link(&self) -> bool {
-        self.gap.top_link
-            && self.kind == crate::LiftKind::Direct
-            && self.wipe_count == 0
-            && self.lift_um == 0
-            && self.moves.len() == 1
-            && self.points.as_slice() == [self.gap.to]
-    }
-
     pub fn waypoints(&self) -> impl Iterator<Item = Position> + '_ {
         self.points.iter().copied()
     }

@@ -80,7 +80,7 @@ pub use pipeline::{
 };
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
 use stages::{Cut, MakeLayers, Source, Tops};
-pub use stages::{Contour, Contours, Cuts, LINE_WIDTH_UM, Regions};
+pub use stages::{Contour, Contours, Cuts, Regions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -490,15 +490,13 @@ pub struct Branch {
     pub overrides: Overrides,
     pub cut: Port<Cuts>,
     pub contours: LayerPort<Contours>,
-    /// Optional producer of the fine outline. The geometry viewport uses
-    /// its public µm projection in `regions`.
-    pub slice_closing: Option<Arc<Node>>,
-    /// Studio's islands at 10 nm after bed repairs, in visit order.
-    pub islands: Option<LayerPort<Islands>>,
+    /// Makes material of the contours.
+    pub slice_closing: Arc<Node>,
+    /// The material of each layer, for the views and the checks. Studio's own outlines are finer.
     pub regions: LayerPort<Regions>,
-    /// Contact-layer correction, with untouched regions on later layers.
+    /// The same, with a first layer that is narrower for the elephant foot.
     pub footprint: LayerPort<Regions>,
-    /// Producer of the footprint, including any retained section samples.
+    /// What makes it narrower.
     pub footprint_stage: Arc<Node>,
     pub gap_paths: LayerPort<GapPaths>,
     pub walls: LayerPort<WallPaths>,
@@ -518,11 +516,12 @@ pub struct Branch {
     pub order: LayerPort<LocalOrder>,
     /// Which layers the object has.
     pub layer_heights: StageView,
-    /// What Studio does to layers near the bed, on its fine grid.
-    pub bottom_repair: Option<StageView>,
+    /// What Studio does to layers near the bed.
+    pub bottom_repair: StageView,
     /// Bambu Studio's algorithms in the order of their work.
     pub studio_stages: Vec<StageView>,
-    pub(crate) studio_bridges: StudioBridges,
+    /// Of bridges over air, then of those over infill.
+    pub(crate) bridge_areas: [LayerPort<Regions>; 2],
     /// Outputs for the views alone. Nothing in the print reads them.
     pub(crate) shown: Port<()>,
     /// Exact material of each deposit.
@@ -532,34 +531,15 @@ pub struct Branch {
 impl Branch {
     /// The stages that a view can show the results of, in the order of their work.
     pub fn stage_views(&self) -> impl Iterator<Item = &StageView> {
-        std::iter::once(&self.layer_heights).chain(&self.bottom_repair).chain(&self.studio_stages)
+        [&self.layer_heights, &self.bottom_repair].into_iter().chain(&self.studio_stages)
     }
 
     /// Areas of bridges over sparse infill, or of those over air.
     #[must_use]
     pub fn bridge_areas(&self, internal: bool) -> &LayerPort<Regions> {
-        let bridges = &self.studio_bridges;
-        if internal { &bridges.internal_area } else { &bridges.external_area }
+        &self.bridge_areas[usize::from(internal)]
     }
 
-    /// What makes the lines in `bridge_areas()`.
-    #[must_use]
-    pub fn bridge_node(&self, internal: bool) -> &Node {
-        &self.studio_bridges.lines(internal).node
-    }
-}
-
-pub(crate) struct StudioBridges {
-    pub internal_area: LayerPort<Regions>,
-    pub external_area: LayerPort<Regions>,
-    pub internal: LayerPort<BridgeLines>,
-    pub external: LayerPort<BridgeLines>,
-}
-
-impl StudioBridges {
-    fn lines(&self, internal: bool) -> &LayerPort<BridgeLines> {
-        if internal { &self.internal } else { &self.external }
-    }
 }
 
 /// Bambu Studio's algorithms that work on all objects together: for the layers of the plate, or for
@@ -656,7 +636,6 @@ pub struct Plan {
     /// Before layers slow down for cooling.
     pub speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
-    pub notation: Port<Notation>,
     /// None leaves it to the printer.
     pub acceleration: Option<Port<AccelerationPlan>>,
     pub limits: Port<MotionLimits>,
@@ -1221,7 +1200,6 @@ impl Slicer {
             filament,
             speed,
             retraction,
-            notation,
             limits,
             kinematics,
             thermal,
@@ -1398,11 +1376,6 @@ impl Report {
         }
     }
 
-    /// The lines in `Branch::bridge_areas()`.
-    pub fn bridge_lines(&self, b: &Branch, internal: bool, id: LayerId) -> Option<&Artifact<BridgeLines>> {
-        self.run.layer_output(b.studio_bridges.lines(internal), id)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
@@ -1411,8 +1384,4 @@ impl Report {
         self.run.event(&port.node, None)
     }
 
-    /// Projections have no independent execution.
-    pub fn layer_event<T>(&self, port: &LayerPort<T>, id: LayerId) -> Option<&Event> {
-        self.run.event(&port.node, Some(id))
-    }
 }

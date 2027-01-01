@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     Action, Density, Fill, HopSettings, HopStrategy, LayerId, LiftKind, MoveKind, OptionKey, Overrides, Planning,
-    Report, RetractionDecision, Slicer, SparsePattern, Speed, Strength, TransferPlan, WipeSettings,
+    Report, RetractionDecision, Slicer, SparsePattern, Speed, Strength, Transfer, TransferPlan, WipeSettings,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -170,8 +170,9 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
     p.machine.retraction.min_travel_um = 200;
     p.reduce_infill_retraction = false;
     let base = preview(&engine, &plate, p);
+    let direct = |t: &Transfer| t.gap.top_link && t.kind == LiftKind::Direct && t.moves.len() == 1;
     let links: Vec<_> =
-        transfers(&base).iter().zip(decisions(&base)).filter(|(t, _)| t.is_top_link()).collect();
+        transfers(&base).iter().zip(decisions(&base)).filter(|(t, _)| direct(t)).collect();
     assert!(!links.is_empty());
     for &(t, &choice) in &links {
         let i = t.moves.start;

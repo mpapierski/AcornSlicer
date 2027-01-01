@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Strokes in whole micrometres, sorted by what they are, as the rest of the plan reads them.
+//! Strokes in whole micrometres, sorted by what they are, for the moves of the plate, the checks and the views.
 use super::route::{Start, Strand, Strokes};
 use super::{Object, Surfaces, walls::Inside};
 use crate::{
@@ -494,7 +494,7 @@ pub(crate) struct Source {
     pub bottom_repair: super::StageView,
 }
 
-/// The ports of an object for the rest of the plan and its inspection.
+/// What the plate, the checks and the views need of an object.
 pub(crate) fn branch(
     source: Source,
     object: Object,
@@ -504,7 +504,7 @@ pub(crate) fn branch(
 ) -> (crate::Branch, Port<crate::LocalPaths>) {
     let studio_stages = object.stages();
     let firmware = &planning.job.firmware;
-    // The rest of the plan also has the layers that Studio deletes.
+    // Studio deletes empty layers at both ends. They have no paths here.
     let paths = strokes
         .padded(&source.regions)
         .zip_shared(placement)
@@ -563,8 +563,7 @@ pub(crate) fn branch(
         overrides: source.overrides,
         cut: source.cut,
         contours: source.contours,
-        slice_closing: Some(source.slice_closing),
-        islands: Some(object.islands.padded(&source.regions)),
+        slice_closing: source.slice_closing,
         footprint: source.footprint,
         footprint_stage: source.footprint_stage,
         gap_paths,
@@ -584,9 +583,9 @@ pub(crate) fn branch(
         order,
         regions: source.regions,
         layer_heights: source.layer_heights,
-        bottom_repair: Some(source.bottom_repair),
+        bottom_repair: source.bottom_repair,
         studio_stages,
-        studio_bridges: crate::StudioBridges { internal_area, external_area, internal, external },
+        bridge_areas: [external_area, internal_area],
         shown,
         strands,
     };

@@ -252,12 +252,9 @@ fn an_object_can_have_bridges_of_its_own() {
     };
     // The lines over air and those over infill: whether they lead across, and their widths.
     let bridges = |r: &Report, object: usize, internal| {
-        let b = &r.plan.branches[object];
-        let layers = (0..r.layers.len()).map(LayerId);
-        let mut lines = Vec::new();
-        for layer in layers {
-            lines.extend(r.bridge_lines(b, internal, layer).unwrap().paths.iter().cloned());
-        }
+        let part = &r.plate.objects[object];
+        let layers = if internal { &part.internal_bridges } else { &part.external_bridges };
+        let lines: Vec<_> = layers.iter().flat_map(|layer| layer.paths.iter().cloned()).collect();
         assert!(!lines.is_empty(), "object {object} has none");
         let long = |[a, b]: [[i64; 2]; 2]| a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])) > 2000;
         let edges = lines.iter().flat_map(|line| line.points.windows(2).map(|w| [w[0], w[1]]));

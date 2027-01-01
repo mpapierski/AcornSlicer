@@ -636,7 +636,7 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let checked = inspect(&engine, registry, job, &small, Appearance::default(), &cancel).unwrap();
     let b = &checked.report.plan.branches[0];
     let layer = slicer::LayerId(15);
-    let lines = checked.report.bridge_lines(b, false, layer).unwrap();
+    let lines = &checked.report.plate.objects[0].external_bridges[layer.0];
     let along = |[a, b]: slicer::Segment| (b[0] - a[0]).abs() > 9_000 && a[1] == b[1];
     assert!(lines.segments().filter(|s| along(s.0)).count() > 20);
     assert!(lines.segments().all(|(s, _)| along(s) || (s[1][0] - s[0][0]).abs() < 1_000));

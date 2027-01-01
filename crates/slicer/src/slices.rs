@@ -252,7 +252,7 @@ impl Stage for Outlines {
     }
 }
 
-/// Rings without Studio's order, for the stages that have not been ported.
+/// Rings in a fixed order, for the views and the checks.
 #[derive(Hash)]
 pub(crate) struct Rings;
 
