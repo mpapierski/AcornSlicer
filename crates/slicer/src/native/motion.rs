@@ -663,7 +663,7 @@ impl Stage for Bind {
         size_of::<Moves>()
             + out.decisions.capacity() * size_of::<RetractionDecision>()
             + out.routes.iter().map(points).sum::<usize>()
-            + RetractionSettings::bytes(&out.retraction)
+            + out.retraction.bytes()
             + out.acceleration.mm_s2.capacity() * size_of::<u32>()
             + out.notation.bytes()
             + out.done.iter().map(|l| l.capacity() * size_of::<u32>()).sum::<usize>()

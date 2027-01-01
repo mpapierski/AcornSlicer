@@ -1,7 +1,7 @@
 //! Navigation is entirely local to a published preview generation.
 use crate::{Slicer, widgets::*};
 use gpui::{Bounds, Context, Div, MouseButton, Pixels, canvas, div, prelude::*, px, relative, rgb};
-use slicer::{BeadShape, Fill, MoveKind, Planning, Routing, Sequence, Travel};
+use slicer::{Fill, MoveKind, Planning, Sequence};
 use viewport::ColorMode;
 
 pub(super) struct Playback {
@@ -76,33 +76,12 @@ impl Slicer {
                                 .on_layer_change)
                             .then_some(enabled);
                         s.set_job(Ok(job), cx);
-                    } else if value.bridges.enabled != s.options.planning.bridges.enabled {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.bridges = (value.bridges.enabled
-                            != s.profiles.resolved.inherited.planning.bridges.enabled)
-                            .then_some(value.bridges.enabled);
-                        s.set_job(Ok(job), cx);
-                    } else if value.bead_shape != s.options.planning.bead_shape {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.bead_shape = (value.bead_shape
-                            != s.profiles.resolved.inherited.planning.bead_shape)
-                            .then_some(value.bead_shape);
-                        s.set_job(Ok(job), cx);
                     } else if value.sequence != s.options.planning.sequence {
                         let mut job = s.profiles.job.clone();
                         job.overrides.sequence = (value.sequence
                             != s.profiles.resolved.inherited.planning.sequence)
                             .then_some(value.sequence);
                         s.set_job(Ok(job), cx);
-                    } else if value.routing != s.options.planning.routing {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.routing = (value.routing
-                            != s.profiles.resolved.inherited.planning.routing)
-                            .then_some(value.routing);
-                        s.set_job(Ok(job), cx);
-                    } else {
-                        s.options.planning = value;
-                        s.plate_changed(cx);
                     }
                 }
             }))
@@ -140,26 +119,6 @@ impl Slicer {
             .when(options.sequence == Sequence::ByObject, |d| {
                 d.child(hint("Objects need the room between them that Bambu Studio asks for."))
             })
-            .child(div().mt_2().child("Bead shape"))
-            .child(
-                row()
-                    .child(option(
-                        "rounded-bead",
-                        "Rounded",
-                        Planning {
-                            bead_shape: BeadShape::Rounded,
-                            ..options
-                        },
-                    ))
-                    .child(option(
-                        "rectangular-bead",
-                        "Rectangular",
-                        Planning {
-                            bead_shape: BeadShape::Rectangular,
-                            ..options
-                        },
-                    )),
-            )
             .child(div().mt_2().child("Reduce infill retraction"))
             .child(
                 row().children([("reduce-on", "On", true), ("reduce-off", "Off", false)].map(
@@ -185,65 +144,8 @@ impl Slicer {
                     },
                 ),
             ))
-            .child(div().mt_2().child("Bridge detection"))
-            .child(
-                row().children([("bridge-on", "On", true), ("bridge-off", "Off", false)].map(
-                    |(id, label, enabled)| {
-                        let mut value = options;
-                        value.bridges.enabled = enabled;
-                        option(id, label, value)
-                    },
-                )),
-            )
-            .child(div().mt_2().child("Path order"))
-            .child(
-                row()
-                    .child(option(
-                        "scanlines",
-                        "Scanlines",
-                        Planning {
-                            routing: Routing::Scanlines,
-                            ..options
-                        },
-                    ))
-                    .child(option(
-                        "shorter",
-                        "Shorter travel",
-                        Planning {
-                            routing: Routing::Shorter,
-                            ..options
-                        },
-                    ))
-                    .child(option(
-                        "studio-order",
-                        "Studio",
-                        Planning {
-                            routing: Routing::Studio,
-                            ..options
-                        },
-                    )),
-            )
-            .child(div().mt_2().child("Travel"))
-            .child(
-                row()
-                    .child(option(
-                        "direct",
-                        "Profile",
-                        Planning {
-                            travel: Travel::Direct,
-                            ..options
-                        },
-                    ))
-                    .child(option(
-                        "lift",
-                        "Always lift 0.4 mm",
-                        Planning {
-                            travel: Travel::Lift,
-                            ..options
-                        },
-                    )),
-            )
-            .when(options.travel == Travel::Direct, |panel| {
+            .child(div().mt_2().child("Lift on retraction"))
+            .child(row().flex_wrap().children({
                 use slicer::HopStrategy::*;
                 let strategies = [
                     ("auto-hop", "Auto", Auto),
@@ -251,31 +153,25 @@ impl Slicer {
                     ("spiral-hop", "Spiral", Spiral),
                     ("normal-hop", "Normal", Normal),
                 ];
-                let modes = strategies.map(|(id, label, strategy)| {
+                strategies.map(|(id, label, strategy)| {
                     let mut value = options;
                     value.hop.strategy = strategy;
                     option(id, label, value).px_1p5()
-                });
-                let wipe = [("wipe-on", "On", true), ("wipe-off", "Off", false)];
-                let help = if options.hop.height_um == 0 {
-                    "Set a positive Z-hop height to enable lifts."
-                } else {
-                    "Auto uses a spiral near overhangs and at layer changes."
-                };
-                panel
-                    .child(div().mt_2().child("Lift on retraction"))
-                    .child(row().flex_wrap().children(modes))
-                    .child(hint(help))
-                    .child(div().mt_2().child("Wipe while retracting"))
-                    .child(row().children(wipe.map(|(id, label, enabled)| {
-                        let mut value = options;
-                        value.wipe.enabled = enabled;
-                        option(id, label, value)
-                    })))
-            })
-            .when(options.travel == Travel::Lift, |panel| {
-                panel.child(hint("Fixed lift overrides profile lifts and disables wiping."))
-            })
+                })
+            }))
+            .child(hint(if options.hop.height_um == 0 {
+                "Set a positive Z-hop height to enable lifts."
+            } else {
+                "Auto uses a spiral near overhangs and at layer changes."
+            }))
+            .child(div().mt_2().child("Wipe while retracting"))
+            .child(row().children([("wipe-on", "On", true), ("wipe-off", "Off", false)].map(
+                |(id, label, enabled)| {
+                    let mut value = options;
+                    value.wipe.enabled = enabled;
+                    option(id, label, value)
+                },
+            )))
             .child(hint("Step through the result with Moves in Preview."))
     }
 
@@ -646,7 +542,7 @@ mod tests {
         let report = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let m = &report.machine;
         let wall = move_readout(m, 0);
-        assert!(wall.contains("45 → 33.33 mm/s (flow limit)"));
+        assert!(wall.contains("45 → 36.85 mm/s (flow limit)"), "{wall}");
         assert!(wall.contains("avg "));
         assert!(wall.contains(&format!(
             "{:.2} mm³/s",

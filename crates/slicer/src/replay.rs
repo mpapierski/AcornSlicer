@@ -3,7 +3,7 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed,
+    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed, TransferBranch,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -39,7 +39,7 @@ pub struct ReplayPlan {
     pub parse: Port<Blocks<Parsed>>,
     pub replay: Port<Blocks<Replayed>>,
     pub flow: Port<FlowAudit>,
-    pub travel: Option<Port<TransferAudit>>,
+    pub travel: Port<TransferAudit>,
     pub controller_words: Option<Port<ControllerWords>>,
     pub hook_lines: Option<Port<HookLines>>,
     pub controller: Option<Port<ControllerAudit>>,
@@ -239,7 +239,6 @@ impl Checks {
         line: usize,
         updates: &[ProgressUpdate],
         shutdown: bool,
-        studio: bool,
     ) -> bool {
         let i = self.checked_progress;
         let Some(update) = updates.get(i) else {
@@ -252,12 +251,10 @@ impl Checks {
         if i == 0 {
             return updates.len() >= 2
                 && update.percent == 0
-                // Studio rounds less than half a minute down.
-                && (studio || update.remaining_minutes > 0)
                 && code.as_str().lines().take(line).all(|s| s.starts_with(';'));
         }
         let prev = &updates[i - 1];
-        if prev.before_move + usize::from(!studio) > update.before_move
+        if prev.before_move > update.before_move
             || prev.percent > update.percent
             || prev.remaining_minutes < update.remaining_minutes
             || (prev.percent, prev.remaining_minutes) == (update.percent, update.remaining_minutes)
@@ -270,7 +267,7 @@ impl Checks {
                 && update.percent == 100
                 && update.remaining_minutes == 0
         } else {
-            update.percent < 100 && (studio || !shutdown && update.remaining_minutes > 0)
+            update.percent < 100
         }
     }
 
@@ -336,7 +333,8 @@ pub struct Replayed {
     samples: Vec<Option<Sample>>,
     net_e: i64,
     setup: Setup,
-    barrier: Option<Barrier>,
+    /// Whether it is the command that waits for all motion.
+    finishes: bool,
     notes: Vec<(usize, Severity, String)>,
 }
 impl Replayed {
@@ -360,18 +358,13 @@ struct Setup {
     relative_e: bool,
 }
 
-#[derive(Hash, PartialEq, Eq)]
-enum Barrier {
-    Finish,
-    DwellMicros(u64),
-}
 #[derive(Hash)]
 struct Replay;
 impl Stage for Replay {
     type Input = (Artifact<Parsed>, Artifact<State>);
     type Output = Replayed;
     const NAME: &'static str = "Replay";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Ordered blocks · modal state, motion, filament and targets".into()
     }
@@ -491,11 +484,7 @@ impl Stage for Replay {
             samples,
             net_e,
             setup,
-            barrier: match block.instructions.as_slice() {
-                [Instruction::Finish] => Some(Barrier::Finish),
-                [Instruction::DwellMs(ms)] => Some(Barrier::DwellMicros((ms * 1000.).round() as u64)),
-                _ => None,
-            },
+            finishes: matches!(block.instructions.as_slice(), [Instruction::Finish]),
             notes,
         })
     }
@@ -511,15 +500,16 @@ impl Stage for Replay {
 struct Check {
     firmware: Firmware,
     max_flow_milli: u32,
-    approach: Option<Approach>,
     has_acceleration: bool,
-    /// The layers are Studio's, with its way to the first of them.
+    /// With the printer's procedures the listing has Studio's way to the first path.
     studio: Option<StudioApproach>,
 }
 
 /// What Studio does before the first path, where the nozzle is still at zero, and after the last.
 #[derive(Hash)]
 struct StudioApproach {
+    /// How the filament moves.
+    filament: Approach,
     /// None if it does not lift.
     hop_um: Option<u32>,
     /// Whether `GCode::change_layer()` retracts and lifts before it leaves for the part.
@@ -640,29 +630,24 @@ impl Check {
     // Check axis words as well as endpoints. A diagonal move straight to the
     // first path has the correct endpoint and net E but can drag the nozzle.
     fn check_approach(&self, out: &mut Checks, code: &Gcode, arrival: &Arrival<'_>, to: Position) {
-        let Some(a) = self.approach else { return };
+        let Some(studio) = &self.studio else { return };
+        let a = &studio.filament;
         let line = arrival.lines.first().map_or(0, |first| first.0);
         modes(out, line, arrival.before);
         let [x, y, z] = self.machine(to);
-        let high = match &self.studio {
-            Some(studio) => studio.hop_um.map(|um| 1000 * i64::from(um)),
-            None => Some(z + 1000 * i64::from(a.lift_um)),
-        };
+        let high = studio.hop_um.map(|um| 1000 * i64::from(um));
         // Without a retraction at the layer change, Studio retracts for this travel if that is
         // long enough. Only a straight lift comes before it, at least to the path, and all of
         // them have the nozzle above the path once it is there.
-        let late = self.studio.as_ref().filter(|studio| !studio.on_layer_change);
-        let near = |studio: &StudioApproach| {
-            (to[0] as f64).hypot(to[1] as f64) < f64::from(studio.min_travel_um)
-        };
-        let retracts = !late.is_some_and(near);
+        let late = !studio.on_layer_change;
+        let near = (to[0] as f64).hypot(to[1] as f64) < f64::from(studio.min_travel_um);
+        let retracts = !(late && near);
         let high = high.filter(|_| retracts);
-        let (before, after) = match late {
-            Some(studio) => {
-                let lift = high.map(|high| high.max(z));
-                (lift.filter(|_| studio.straight), high.filter(|&high| high > z))
-            }
-            None => (high, None),
+        let (before, after) = if late {
+            let lift = high.map(|high| high.max(z));
+            (lift.filter(|_| studio.straight), high.filter(|&high| high > z))
+        } else {
+            (high, None)
         };
         if xyz(arrival.before).is_none() {
             out.note(
@@ -679,22 +664,21 @@ impl Check {
             );
         }
         let retract = 1000 * i64::from(a.retract_um);
-        // Studio leaves the limits of the axes to the printer.
-        let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
         let filament = |nm, mm_s, moves| {
             (retract != 0 && moves).then_some(([None; 3], Some(nm), Speed::new(mm_s)))
         };
         let scans = self.scans_before(to);
-        let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
+        // Studio leaves the limits of the axes to the printer.
+        let vertical = |z| ([None, None, Some(z)], None, studio.travel_mm_s);
         // Studio does not descend to where it is.
-        let there = self.studio.is_some() && late.is_none() && before == Some(z);
+        let there = !late && before == Some(z);
         let down = (!there).then_some(z);
         let steps = [
             filament(-retract, a.retract_mm_s, scans),
             filament(retract, a.deretract_mm_s, scans),
             filament(-retract, a.retract_mm_s, retracts),
             before.map(vertical),
-            Some(([Some(x), Some(y), None], None, xy_mm_s)),
+            Some(([Some(x), Some(y), None], None, studio.travel_mm_s)),
             after.map(vertical),
             down.map(vertical),
             filament(retract, a.deretract_mm_s, retracts),
@@ -721,7 +705,6 @@ impl Check {
             if motion.xyz.map(|v| v.map(nm)) != axes
                 || motion.e.map(nm) != extrusion
                 || feed != (60_000. * speed.mm_s()).round() as i64
-                || (motion.feed.is_none() && self.studio.is_none())
             {
                 out.note(
                     at,
@@ -764,8 +747,7 @@ impl Check {
             }
             JobAction::AuxiliaryFan { percent } => end.fans[2] == Some((percent * 255 / 100) as u8),
             JobAction::MotorsOff => end.motors == Some(false),
-            JobAction::Dwell { ms } => block.barrier == Some(Barrier::DwellMicros(u64::from(ms) * 1000)),
-            JobAction::FinishMoves => block.barrier == Some(Barrier::Finish),
+            JobAction::FinishMoves => block.finishes,
         }
     }
 }
@@ -788,7 +770,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -887,10 +869,7 @@ impl Stage for Check {
                 auxiliary = block.after.fans[2];
             }
             if let Section::Progress(i) = section {
-                let studio = self.studio.is_some();
-                if i != out.checked_progress
-                    || !out.matches_progress(code, line, progress, shutdown, studio)
-                {
+                if i != out.checked_progress || !out.matches_progress(code, line, progress, shutdown) {
                     out.note(
                         line,
                         Severity::Error,
@@ -903,7 +882,7 @@ impl Stage for Check {
                 frame.after(call);
             }
             match section {
-                Section::Frame(kind @ (Frame::Fixed | Frame::Filament)) => {
+                Section::Frame(kind @ Frame::Fixed) => {
                     let complete = out.checked_commands == job.body.steps.len();
                     for at in line..line + block.samples.len() {
                         let text = code.line(at).unwrap_or_default();
@@ -1115,10 +1094,6 @@ impl Stage for Check {
                     let mut material = 0.;
                     while let Some(&command) = job.body.steps.get(out.checked_commands) {
                         out.checked_commands += 1;
-                        // Only Studio pulls the filament before the printer's own lines.
-                        if self.studio.is_none() {
-                            frame.leave();
-                        }
                         let filament = |sign: i64, nm: u64| sign * nm as i64;
                         let (delta, feed) = match command {
                             Command::Extrude {
@@ -1155,7 +1130,7 @@ impl Stage for Check {
                             }
                             Command::Travel { to, feed_mm_s } => {
                                 // A wipe without a retraction is one, too.
-                                if self.approach.is_none_or(|a| a.retract_um > 0) {
+                                if self.studio.as_ref().is_none_or(|studio| studio.filament.retract_um > 0) {
                                     frame.leave();
                                 }
                                 expected_at = Some(self.machine(to));
@@ -1263,7 +1238,7 @@ impl Plan {
             language::Dialect::Marlin
         };
         // Studio's own lines are only in the listing with the printer's procedures.
-        let written = self.written.as_ref().filter(|_| self.composition.is_some());
+        let written = self.composition.as_ref().map(|_| &self.written);
         let blocks = self.gcode.then(Split);
         let parse = self
             .gcode
@@ -1288,74 +1263,40 @@ impl Plan {
         let body = unrolled
             .zip(&replay)
             .derive("Blocks of the body", |(unrolled, blocks)| body::Body::new(unrolled, blocks));
-        let flow = self
-            .flow_geometry
-            .zip(&body)
-            .zip(&self.overhangs)
-            .then(flow::Audit::new(&self.planning, self.studio.is_some(), &self.branches));
+        let flow = self.flow_geometry.zip(&body).then(flow::Audit::new(&self.planning, &self.branches));
         use crate::{OptionKey::*, Switch};
-        let travel = self.transfer_policy.as_ref().map(|t| {
-            let native = t.grounds.is_some();
-            let starts = if native {
-                self.flow_geometry.derive("Starts of strands", |(_, fits)| {
-                    (**fits).as_ref().map_or_else(Vec::new, crate::fitted::Fits::starts)
-                })
-            } else {
-                Port::source("Gaps of the plan", Artifact::default())
-            };
-            let grounds = t.grounds.clone().unwrap_or_else(|| {
-                Port::source("No travel without retraction", Artifact::default())
-            });
-            let arrivals = self.written.as_ref().map_or_else(
-                || Port::source("One object", Artifact::default()),
-                |written| {
-                    written.marks.derive("Ways to the next object", |marks| {
-                        marks.iter().filter_map(|marks| marks.restart).collect::<Vec<_>>()
-                    })
-                },
-            );
-            let check = body
-                .zip(&self.deposits)
-                .zip(&t.decisions.zip(&t.routes))
-                .zip(&starts.zip(&arrivals).zip(&self.placements.zip(&grounds)))
-                .then(transfers::Audit::new(
-                    &self.planning, native, self.branches.len(), written.map(|w| w.bed_um),
-                ));
-            let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
-            if self.planning.hop.height_um > 0 {
-                keys.extend([HopAbove, HopBelow]);
-            }
-            if t.wipes.is_some() {
-                keys.extend([WipeDistance, BeforeWipe]);
-            }
-            if native && self.planning.reduce_infill_retraction {
-                keys.extend([InnerWidth, Infill]);
-            }
-            if written.is_some() {
-                keys.extend([BedWidth, BedDepth, BuildHeight]);
-            }
-            self.reads.bind(&check.node, keys);
-            if self.branches.len() > 1 {
-                self.reads.switches(&check.node, &[crate::Switch::PrintSequence]);
-            }
-            check
+        let TransferBranch { decisions, routes, grounds, .. } = &self.transfer_policy;
+        let starts = self
+            .flow_geometry
+            .derive("Starts of strands", |(_, strands)| strands.iter().map(|s| (s.start, s.role)).collect());
+        let arrivals = self.written.marks.derive("Ways to the next object", |marks| {
+            marks.iter().filter_map(|marks| marks.restart).collect::<Vec<_>>()
         });
-        let travel_check = travel.clone().unwrap_or_else(|| {
-            Port::source(
-                "No coordinated transfers",
-                Artifact::new(TransferAudit::default()),
-            )
-        });
-        let mut flow_inputs = vec![
-            Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed, RetractDistance,
-            WipeDistance, BeforeWipe,
-        ];
-        let slowdown = self.planning.machine.speed.overhang_wall_mm_s.is_some();
-        if slowdown || self.studio.is_some() {
-            flow_inputs.push(BridgeSpeed);
+        let travel = body
+            .zip(&self.deposits)
+            .zip(&decisions.zip(routes))
+            .zip(&starts.zip(&arrivals).zip(&self.placements.zip(grounds)))
+            .then(transfers::Audit::new(&self.planning, self.branches.len(), written.map(|w| w.bed_um)));
+        let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
+        if self.planning.hop.height_um > 0 {
+            keys.extend([HopAbove, HopBelow]);
         }
-        if slowdown {
-            flow_inputs.extend([
+        if self.planning.reduce_infill_retraction {
+            keys.extend([InnerWidth, Infill]);
+        }
+        if written.is_some() {
+            keys.extend([BedWidth, BedDepth, BuildHeight]);
+        }
+        self.reads.bind(&travel.node, keys);
+        if self.branches.len() > 1 {
+            self.reads.switches(&travel.node, &[Switch::PrintSequence]);
+        }
+        let mut keys = vec![
+            Diameter, Multiplier, MaxFlow, OverhangWallSpeed, RetractDistance, WipeDistance, BeforeWipe,
+            BridgeSpeed,
+        ];
+        if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
+            keys.extend([
                 WallSpeed,
                 InnerWallSpeed,
                 OverhangQuarter,
@@ -1364,15 +1305,14 @@ impl Plan {
                 OverhangFull,
             ]);
         }
-        self.reads
-            .deposition(&flow.node, self.planning.bridges, flow_inputs);
-        if self.branches.iter().any(crate::Branch::is_native) {
-            self.reads.also(&flow.node, &[BridgeFlow, ThickBridges, SolidWidth, InnerWidth]);
-            let own = |branch: &crate::Branch| branch.overrides.planning(self.planning, true).bridges;
-            if self.branches.iter().any(|branch| flow::Bridges::are_high(own(branch))) {
-                self.reads.also(&flow.node, &[FirstLayerSpeed]);
-            }
+        if !self.branches.is_empty() {
+            keys.extend([BridgeFlow, ThickBridges, SolidWidth, InnerWidth]);
         }
+        let own = |branch: &crate::Branch| branch.overrides.planning(self.planning).bridges;
+        if self.branches.iter().any(|branch| flow::Bridges::are_high(own(branch))) {
+            keys.push(FirstLayerSpeed);
+        }
+        self.reads.bind(&flow.node, keys);
         let words = self.gcode.zip(&parse).then(controller::Observe);
         let controller = controller::attach(&self, &words);
         if let Some(port) = &controller {
@@ -1415,7 +1355,7 @@ impl Plan {
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
                     .zip(&progress.zip(&around))
-                    .zip(&flow.zip(&travel_check).zip(&label_check).zip(&audit.zip(&control_check))),
+                    .zip(&flow.zip(&travel).zip(&label_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {
                 studio: written.map(|_| {
@@ -1423,6 +1363,7 @@ impl Plan {
                     let lifts = hop.lifts_at(0) && retraction.distance_um > 0;
                     let wipe = self.planning.wipe;
                     StudioApproach {
+                        filament: Approach::from(&self.planning),
                         hop_um: lifts.then_some(hop.height_um),
                         on_layer_change: retraction.on_layer_change,
                         straight: hop.strategy == HopStrategy::Normal,
@@ -1435,7 +1376,6 @@ impl Plan {
                 }),
                 firmware: firmware.of_paths(),
                 max_flow_milli: self.planning.machine.speed.max_flow_milli,
-                approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
                 has_acceleration: controller.is_some(),
             });
         // Without acceleration there are no limits to check.
@@ -1453,13 +1393,7 @@ impl Plan {
         use Switch::{FirstLayerScan, InfillRetraction, LayerRetraction, LiftStrategy, Wipe};
         let lift: &[_] = if self.planning.hop.height_um > 0 { &[LiftStrategy] } else { &[] };
         self.reads.switches(&flow.node, &[Wipe]);
-        if let Some(travel) = &travel {
-            let own = match &self.studio {
-                Some(_) => vec![LayerRetraction, InfillRetraction],
-                None => [&[LayerRetraction, Wipe], lift].concat(),
-            };
-            self.reads.switches(&travel.node, &own);
-        }
+        self.reads.switches(&travel.node, &[LayerRetraction, InfillRetraction]);
         if written.is_some() {
             let own = [&[LayerRetraction, Wipe, FirstLayerScan], lift].concat();
             self.reads.switches(&check.node, &own);
@@ -1497,7 +1431,7 @@ impl Report {
         Some(self.run.output(self.plan.replay.as_ref()?.x1c.as_ref()?)?)
     }
     pub fn transfer_audit(&self) -> Option<&TransferAudit> {
-        Some(self.run.output(self.plan.replay.as_ref()?.travel.as_ref()?)?)
+        Some(self.run.output(&self.plan.replay.as_ref()?.travel)?)
     }
     pub fn flow_audit(&self) -> Option<&FlowAudit> {
         Some(self.run.output(&self.plan.replay.as_ref()?.flow)?)

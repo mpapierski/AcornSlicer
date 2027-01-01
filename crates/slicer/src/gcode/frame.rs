@@ -1,6 +1,6 @@
 //! The printer's own lines around the layers, which belong to neither a procedure nor a path:
-//! `GCode::_do_export()` and `process_layer()`. They do not depend on the order of the paths, so
-//! both listings take them from here, and the replay demands them.
+//! `GCode::_do_export()` and `process_layer()`. The listing takes them from here, and the replay
+//! demands them.
 use super::{AUXILIARY_OFF, Frame, exhaust_fan};
 use crate::LayerId;
 use crate::procedures::HookKind;
@@ -26,44 +26,21 @@ pub struct PrinterLine {
     pub(crate) frame: Frame,
 }
 
-/// `retract()` and `unretract()` around the scan, so that nothing drips onto the first layer.
-#[derive(Clone, Copy, Hash)]
-struct Pull {
-    um: u32,
-    mm_s: u32,
-    back_mm_s: u32,
-}
-
 /// All but a few lines are the same in every print.
 #[derive(Hash)]
 pub(crate) struct PrinterCommands {
     scan: bool,
-    /// Only for paths that do not pull the filament for the scan. Studio's do.
-    pull: Option<Pull>,
     exhaust_percent: Option<u32>,
     auxiliary_fan: bool,
 }
 
 impl PrinterCommands {
-    pub fn new(p: &crate::Planning, studio: bool) -> Self {
-        let (retraction, scan) = (p.machine.retraction, p.scans_first_layer());
-        let pull = Pull {
-            um: retraction.distance_um,
-            mm_s: retraction.speed_mm_s,
-            back_mm_s: retraction.deretract_speed(),
-        };
+    pub fn new(p: &crate::Planning) -> Self {
         Self {
-            scan,
-            pull: (scan && !studio && pull.um > 0).then_some(pull),
+            scan: p.scans_first_layer(),
             exhaust_percent: p.job.firmware.exhaust_percent,
             auxiliary_fan: p.job.firmware.auxiliary_fan_p2,
         }
-    }
-
-    /// Which numbers of the settings it reads.
-    pub fn keys(&self) -> &'static [crate::OptionKey] {
-        use crate::OptionKey::{DeretractSpeed, RetractDistance, RetractSpeed};
-        if self.pull.is_some() { &[RetractDistance, RetractSpeed, DeretractSpeed] } else { &[] }
     }
 }
 
@@ -80,7 +57,7 @@ impl Stage for PrinterCommands {
         format!("X1 Carbon · scan of the first layer {scan} · exhaust fan {exhaust}")
     }
     fn run(&self, layers: &Self::Input) -> Result<Self::Output> {
-        use Frame::{Filament, Fixed};
+        use Frame::Fixed;
         use HookKind::{FilamentStart, LayerChange, MachineStart};
         use Place::{After, Departure, Paths};
         let mut lines = Vec::new();
@@ -110,13 +87,7 @@ impl Stage for PrinterCommands {
             let second = After(LayerChange, second);
             add(second, Fixed, &Command::Mark(Mark::Recovery).to_string());
             if self.scan {
-                if let Some(Pull { um, mm_s, .. }) = self.pull {
-                    add(second, Filament, &format!("G1 E-{:.3} F{}", f64::from(um) / 1000., 60 * mm_s));
-                }
                 add(second, Fixed, &Command::Mark(Mark::Scan).to_string());
-                if let Some(Pull { um, back_mm_s, .. }) = self.pull {
-                    add(second, Filament, &format!("G1 E{:.3} F{}", f64::from(um) / 1000., 60 * back_mm_s));
-                }
             }
             add(Paths(end), Fixed, "; close powerlost recovery\nM1003 S0");
         }

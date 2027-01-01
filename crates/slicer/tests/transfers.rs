@@ -79,7 +79,7 @@ fn transfers(r: &Report) -> &TransferPlan {
 }
 
 fn decisions(r: &Report) -> &[RetractionDecision] {
-    r.run.output(&r.plan.transfer_policy.as_ref().unwrap().decisions).unwrap()
+    r.run.output(&r.plan.transfer_policy.decisions).unwrap()
 }
 
 #[test]

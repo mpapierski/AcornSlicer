@@ -435,7 +435,6 @@ impl Outline<'_> {
         let Self { slices, lines, widths, planning, classic, strength, detail } = *self;
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
-        let shape = planning.bead_shape;
         let own = [LineRole::Outer, LineRole::Inner];
         let thin_walls = classic.detect_thin_wall;
         let thin = if thin_walls { " · single lines where no loop fits" } else { "" };
@@ -444,7 +443,7 @@ impl Outline<'_> {
             (widths.flow(LineRole::Outer, line), thin_walls.then(inner))
         });
         let outer = slices.slices.zip(&flows).map(GenerateOuter { detail, thin: Told(thin.into()) });
-        reads.lines(&outer.node, shape, |first| {
+        reads.lines(&outer.node, |first| {
             let roles = if thin_walls { &own[..] } else { &own[..1] };
             [vec![ThinWalls, WallResolution], widths_of(widths, roles, first)].concat()
         });
@@ -458,7 +457,7 @@ impl Outline<'_> {
             let above = around.derive("Islands above", |near| island(near, 1));
             let threshold_percent = classic.top_area_threshold_percent;
             let open = outer.zip(&above).zip(&flows).map(FindOpen { threshold_percent });
-            reads.lines(&open.node, shape, |first| {
+            reads.lines(&open.node, |first| {
                 [vec![TopAreaThreshold], widths_of(widths, &own, first)].concat()
             });
             stages.push(StageView::layers(&open));
@@ -500,7 +499,7 @@ impl Outline<'_> {
             detail,
             single: Told(told),
         });
-        reads.lines(&perimeters.node, shape, |first| {
+        reads.lines(&perimeters.node, |first| {
             let mut keys = vec![Walls, GapSpeed, OverhangWalls, WallResolution, Infill];
             if detect_overhangs {
                 keys.push(OverhangWallSpeed);
@@ -550,7 +549,7 @@ impl WallBranch {
     ) -> Self {
         use OptionKey::*;
         let detail = Detail::new(planning);
-        let classic = planning.classic.expect("supported settings have Classic walls");
+        let classic = planning.classic;
         let outline = Outline { slices, lines, widths, planning, classic, strength, detail };
         let walled = strength.walls > 0;
         let Loops { paths, rooms, opens, mut stages } =
@@ -571,7 +570,7 @@ impl WallBranch {
         };
         let insides =
             rooms.zip(&finish).zip(&widths.flows(lines, roles)).map(FillInside { resolution_um: detail.resolution_um, finish: Told(told) });
-        reads.lines(&insides.node, planning.bead_shape, |first| {
+        reads.lines(&insides.node, |first| {
             let mut keys = vec![WallResolution];
             if walled {
                 keys.extend([GapFilter, InfillOverlap]);
@@ -595,7 +594,7 @@ impl WallBranch {
             };
             let bridge = fitted.zip(lines).derive("Walls over air", bridge);
             let bridged = fitted.zip(&bridge).map(BridgeWalls(Told(widths.describe_bridges())));
-            reads.lines(&bridged.node, planning.bead_shape, |first| {
+            reads.lines(&bridged.node, |first| {
                 vec![BridgeFlow, ThickBridges, widths.key(LineRole::Inner, first)]
             });
             stages.extend([StageView::layers(&fitted), StageView::layers(&bridged)]);

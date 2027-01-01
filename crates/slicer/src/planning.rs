@@ -1,39 +1,39 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
+#[allow(dead_code)]
 mod islands;
 mod monotonic;
+#[allow(dead_code)]
 pub(crate) mod studio;
+#[allow(dead_code)]
 pub(crate) mod routes;
 use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
 use mesh::ObjectId;
-use pipeline::{Artifact, Result, Stage};
+use crate::native::Strand;
+use pipeline::{Artifact, Port, Result, Stage};
 use std::cmp::Reverse;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// What decides on the paths and the program beside `Strength`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Planning {
     pub job: crate::JobSettings,
     pub acceleration: crate::AccelerationSettings,
-    pub plane_side: mesh::PlaneSide,
-    pub section_xy: crate::SectionXY,
-    pub section_z: crate::SectionZ,
-    /// `min_layer_height` of the nozzle, or zero for Studio's default. With centred sections it
-    /// decides on the last bits of the heights of layers.
+    /// `min_layer_height` of the nozzle, or zero for Studio's default. It decides on the last bits
+    /// of the heights of layers.
     pub min_layer_um: u32,
     /// Per-layer morphological closing after cutting. Zero leaves open cracks.
     pub slice_closing_radius_um: u32,
     pub bridges: crate::BridgeSettings,
-    /// Studio Classic offsets and variable-width residual paths.
-    pub classic: Option<crate::ClassicSettings>,
-    pub surfaces: Option<crate::SurfaceSettings>,
+    /// What decides on Classic walls and the gaps between them.
+    pub classic: crate::ClassicSettings,
+    pub surfaces: crate::SurfaceSettings,
     pub vertical_shell: crate::VerticalShell,
     pub detect_narrow_internal_solid_infill: bool,
     pub detect_floating_vertical_shell: bool,
     pub top_shell_thickness_um: u32,
     pub bottom_shell_thickness_um: u32,
     pub reduce_infill_retraction: bool,
-    pub support_check: Option<crate::SupportSettings>,
     pub widths: LineWidths,
-    pub bead_shape: crate::BeadShape,
     /// Percentage of the mean adjacent spacing, applied only when walls exist.
     pub infill_overlap_percent: u8,
     pub brim: crate::BrimSettings,
@@ -46,11 +46,9 @@ pub struct Planning {
     pub seam_placement_away_from_overhangs: bool,
     /// Resolved length to trim from the end of each wall. Zero keeps loops closed.
     pub seam_gap_um: u32,
-    /// Deposited winding, independent of routing and contour orientation.
+    /// The way around of outer contours. Holes go the other way.
     pub loop_direction: crate::LoopDirection,
-    pub routing: Routing,
     pub sequence: Sequence,
-    pub travel: Travel,
     pub hop: crate::HopSettings,
     pub wipe: crate::WipeSettings,
     pub machine: crate::MachineSettings,
@@ -62,6 +60,46 @@ pub struct Planning {
     pub raft_gap_nm: i32,
 }
 
+impl Default for Planning {
+    /// What Bambu Studio v02.09.02.62 takes for settings that a preset leaves open, from its
+    /// PrintConfig.cpp. Widths, shells and most speeds are ours.
+    fn default() -> Self {
+        Self {
+            job: Default::default(),
+            acceleration: Default::default(),
+            min_layer_um: 0,
+            slice_closing_radius_um: 49,
+            bridges: Default::default(),
+            classic: Default::default(),
+            surfaces: Default::default(),
+            vertical_shell: Default::default(),
+            detect_narrow_internal_solid_infill: true,
+            detect_floating_vertical_shell: true,
+            top_shell_thickness_um: 0,
+            bottom_shell_thickness_um: 0,
+            reduce_infill_retraction: false,
+            widths: Default::default(),
+            infill_overlap_percent: 15,
+            brim: Default::default(),
+            elephant_foot_um: 0,
+            wall_resolution: Default::default(),
+            curves: Default::default(),
+            seam: Default::default(),
+            seam_placement_away_from_overhangs: false,
+            // 15% of the nozzle
+            seam_gap_um: 60,
+            loop_direction: Default::default(),
+            sequence: Default::default(),
+            hop: Default::default(),
+            wipe: Default::default(),
+            machine: Default::default(),
+            profile: Default::default(),
+            gcode: Default::default(),
+            raft_gap_nm: 100_000,
+        }
+    }
+}
+
 impl Planning {
     /// `gap_raft_object`, whether there is one.
     pub(crate) fn raft_gap(&self, layer_um: u32) -> bool {
@@ -70,6 +108,21 @@ impl Planning {
             return (gap / (f64::from(layer_um) / 1000.) + 1e-4).round() > 0.;
         }
         gap > 0.
+    }
+
+    /// Studio uses the nominal inner width at every perimeter, even on
+    /// a layer with only an outer perimeter. Fall back to the nozzle.
+    pub fn wall_proximity_um(&self) -> u32 {
+        if self.widths.inner_unset {
+            self.bridges.nozzle_um
+        } else {
+            self.widths.inner_um
+        }
+    }
+
+    /// Whether the printer looks at the first layer before it starts the second.
+    pub(crate) fn scans_first_layer(&self) -> bool {
+        self.profile.controller.is_some() && self.job.firmware.scan_first_layer
     }
 }
 
@@ -81,7 +134,7 @@ pub struct LineWidths {
     /// at import, so changing this tolerance leaves deposited paths alone.
     pub base_um: u32,
     pub first_um: Option<u32>,
-    /// Fills of the first layer. Only Studio's order tells them, and top surfaces, apart.
+    /// Fills of the first layer.
     pub first_fill_um: Option<u32>,
     pub outer_um: u32,
     pub inner_um: u32,
@@ -108,25 +161,22 @@ impl Default for LineWidths {
     }
 }
 
-/// `enable_arc_fitting`: how Studio's algorithms write curves. The older ones only know lines.
+/// `enable_arc_fitting`: how curves are written. Not every printer knows arcs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Curves {
-    #[default]
     Arcs,
+    #[default]
     Lines,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Seam {
     /// Back, in Studio's words.
-    #[default]
     Rear,
-    /// Studio has no such seams.
-    Front,
+    #[default]
     Aligned,
-    /// Close to the nozzle. Only Studio's order knows it.
+    /// Close to the nozzle.
     Nearest,
-    /// Only Studio's order knows it.
     Random,
 }
 
@@ -136,16 +186,6 @@ pub enum Sequence {
     ByLayer,
     ByObject,
 }
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Travel {
-    /// Follow the profile. Transfers without an active hop or wipe are direct.
-    #[default]
-    Direct,
-    /// Diagnostic override. Lift every XY gap by 0.4 mm, with no wipe.
-    Lift,
-}
-pub const LIFT_UM: i64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fill {
@@ -186,14 +226,12 @@ pub enum LocalPath {
 
 pub type LocalOrder = Vec<LocalPath>;
 
-/// Geometry shared by routing, layer contact checks and wall speed bands.
-/// Floating speed boundaries are annotations applied after these consumers.
+/// The paths of a layer, for the check of its contact with the one below.
 #[derive(Clone, Hash)]
 pub(crate) struct LayerPaths {
     pub walls: Artifact<WallPaths>,
-    /// Only contact checks need this projection, and only if a split or gap
-    /// changed the deposited pieces. Pure rotations share the original audit.
-    pub wall_cuts: Option<Artifact<Vec<WallStart>>>,
+    /// Where each wall starts and ends.
+    pub starts: Artifact<Vec<WallStart>>,
     pub wall_beads: Artifact<crate::WallBeads>,
     pub gaps: Artifact<crate::GapPaths>,
     pub sparse: Artifact<crate::ConnectedInfill>,
@@ -259,55 +297,6 @@ impl LayerPaths {
         if reverse { [b, a] } else { [a, b] }
     }
 
-    /// Project the selected order to the directed, pre-wipe fill gaps. A
-    /// wall terminates the run. Never join across one or split a chain.
-    pub(crate) fn fill_gaps(&self, order: &LocalOrder) -> Vec<Segment> {
-        let mut gaps = Vec::new();
-        let mut previous = None;
-        for &path in order {
-            let [start, end] = match path {
-                LocalPath::GapRun { index, from, to } => {
-                    let p = &self.gaps.paths[index].points;
-                    [p[from], p[to]]
-                }
-                LocalPath::Line {
-                    fill,
-                    index,
-                    reverse,
-                } if fill != Fill::ThinWall => self.line_ends(fill, index, reverse),
-                _ => {
-                    previous = None;
-                    continue;
-                }
-            };
-            let pass = path.top_pass(&self.top);
-            if let Some((from, prior)) = previous
-                && from != start
-            {
-                // In-pass zero-flow moves never enter the ordinary
-                // infill retraction exception or its spatial index.
-                let linked = pass.is_some()
-                    && pass == prior
-                    && crate::skin::monotonic::short_link([from, start], self.top.width_um);
-                if !linked {
-                    gaps.push([from, start]);
-                }
-            }
-            previous = Some((end, pass));
-        }
-        gaps
-    }
-}
-
-/// All policies keep wall seams and whole chains. Shorter also selects
-/// among local alternatives in scheduled plate order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Routing {
-    Scanlines,
-    #[default]
-    Shorter,
-    /// Chain slice contours, then route the walls and fill of each island locally.
-    Studio,
 }
 
 #[derive(Hash)]
@@ -721,6 +710,33 @@ pub struct Visit {
 }
 pub type Schedule = Vec<Visit>;
 
+/// The layers of the objects in the order of printing. It depends on which of them print
+/// something, and on the route of the nozzle where that decides.
+pub(crate) fn schedule(
+    branches: &[crate::Branch],
+    route: &crate::native::RouteBranch,
+    sequence: Sequence,
+) -> Port<Schedule> {
+    let orders = Port::gather(branches.iter().map(|b| b.order.all()).collect());
+    let visits = orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
+        let visits = layers.iter().flat_map(|printed| {
+            let layer = printed.step.layer;
+            printed.order.iter().map(move |&slot| Visit { slot, layer })
+        });
+        visits.filter(|visit| !stacks[visit.slot][visit.layer.0].is_empty()).collect()
+    });
+    visits.then(sequence)
+}
+
+/// The material of each deposit of the plate, in the order of printing.
+pub(crate) fn strands(branches: &[crate::Branch], schedule: &Port<Schedule>) -> Port<Vec<Strand>> {
+    let stacks = Port::gather(branches.iter().map(|b| b.strands.all()).collect());
+    stacks.zip(schedule).derive("Scheduled volumes", |(stacks, visits)| {
+        let layers = visits.iter().map(|v| &stacks[v.slot][v.layer.0]);
+        layers.flat_map(|layer| layer.iter().copied()).collect()
+    })
+}
+
 impl Sequence {
     /// The objects of a layer may come in any order.
     fn key(self, visit: Visit) -> (usize, usize) {
@@ -944,11 +960,6 @@ impl DepositPlan {
                 }
             }
         }
-    }
-
-    pub(crate) fn extrusion_before(&self, end: usize) -> Option<usize> {
-        let n = self.extrusion_starts.partition_point(|&i| i < end);
-        n.checked_sub(1).map(|i| self.extrusion_starts[i])
     }
 
     pub(crate) fn top_pass_before(&self, end: usize) -> Option<usize> {
@@ -1248,29 +1259,6 @@ impl Transfer {
     }
 }
 pub type TransferPlan = Vec<Transfer>;
-
-impl Stage for Travel {
-    type Input = Vec<Gap>;
-    type Output = TransferPlan;
-    const NAME: &'static str = "Transfers";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
-        match self {
-            Self::Direct => "Direct · Z up before XY, Z down after".into(),
-            Self::Lift => format!("Lift {:.2} mm for XY travel", LIFT_UM as f64 / 1000.),
-        }
-    }
-    fn run(&self, gaps: &Vec<Gap>) -> Result<TransferPlan> {
-        crate::transfer::plain(gaps, *self)
-    }
-    fn bytes(out: &TransferPlan) -> usize {
-        out.capacity() * size_of::<Transfer>()
-            + out
-                .iter()
-                .map(|t| t.points.capacity() * size_of::<Position>())
-                .sum::<usize>()
-    }
-}
 
 #[derive(Hash)]
 pub(crate) struct ExpandMotion;

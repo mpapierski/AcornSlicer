@@ -536,7 +536,7 @@ pub(crate) struct Source {
     pub overrides: crate::Overrides,
     pub cut: Port<crate::Cuts>,
     pub contours: LayerPort<crate::Contours>,
-    pub slice_closing: Option<std::sync::Arc<crate::Node>>,
+    pub slice_closing: std::sync::Arc<crate::Node>,
     pub regions: LayerPort<Regions>,
     pub footprint: LayerPort<Regions>,
     pub footprint_stage: std::sync::Arc<crate::Node>,
@@ -551,7 +551,7 @@ pub(crate) fn branch(
     strokes: &LayerPort<Strokes>,
     placement: &Port<Placement>,
     planning: &crate::Planning,
-) -> (crate::Branch, crate::ObjectPaths) {
+) -> (crate::Branch, Port<crate::LocalPaths>) {
     let studio_stages = object.stages();
     let firmware = &planning.job.firmware;
     // The rest of the plan also has the layers that Studio deletes.
@@ -571,10 +571,11 @@ pub(crate) fn branch(
     let internal = paths.select("Internal bridges", |p| &p.internal);
     let external = paths.select("External bridges", |p| &p.external);
     let order = paths.select("Printed order", |p| &p.order);
+    let strands = paths.select("Extruded volumes", |p| &p.strands);
     let layer_paths = paths.derive("Layer paths", |p| crate::planning::LayerPaths {
         walls: p.walls.clone(),
         gaps: p.gaps.clone(),
-        wall_cuts: None,
+        starts: p.starts.clone(),
         wall_beads: p.beads.clone(),
         sparse: p.sparse.clone(),
         top: p.top.clone(),
@@ -583,12 +584,8 @@ pub(crate) fn branch(
         internal: p.internal.clone(),
         external: p.external.clone(),
     });
-    let support = planning.support_check.map(|settings| {
-        let checked = layer_paths.zip(&starts).derive("Opened walls", |(p, starts)| {
-            crate::planning::LayerPaths { wall_cuts: Some(starts.clone()), ..(**p).clone() }
-        });
-        crate::SupportBranch::build(settings, &source.cut, &source.regions, &checked)
-    });
+    let settings = crate::SupportSettings::default();
+    let support = crate::SupportBranch::build(settings, &source.cut, &source.regions, &layer_paths);
     let inside = object.walls.inside.map(DrawInside).padded(&source.regions);
     let interior = inside.select("Fill area", |inside| &inside.fill);
     let raw_interior = inside.select("Within walls", |inside| &inside.within);
@@ -629,12 +626,7 @@ pub(crate) fn branch(
         .zip(&gap_paths.all())
         .zip(&clips.all().zip(&sparse.all()))
         .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solids.all()).zip(&internal.all().zip(&external.all())));
-    let parts = crate::ObjectPaths {
-        features,
-        paths: layer_paths,
-        walls: walls.clone(),
-        runs: starts.all().zip(&beads.all()),
-    };
+    let paths = features.zip(&order.all().zip(&starts.all().zip(&beads.all())));
     let within = perimeters.all().zip(&raw_interior.all());
     let masks = top_mask.all().zip(&bottom_mask.all());
     let shown = within
@@ -650,7 +642,7 @@ pub(crate) fn branch(
         overrides: source.overrides,
         cut: source.cut,
         contours: source.contours,
-        slice_closing: source.slice_closing,
+        slice_closing: Some(source.slice_closing),
         islands: Some(object.islands.padded(&source.regions)),
         footprint: source.footprint,
         footprint_stage: source.footprint_stage,
@@ -724,11 +716,11 @@ pub(crate) fn branch(
         layer_heights: source.layer_heights,
         bottom_repair: Some(source.bottom_repair),
         studio_stages,
-        studio_bridges: Some(crate::StudioBridges { internal_area, external_area, internal, external }),
-        shown: Some(shown),
-        strands: Some(paths.select("Extruded volumes", |p| &p.strands)),
+        studio_bridges: crate::StudioBridges { internal_area, external_area, internal, external },
+        shown,
+        strands,
     };
-    (branch, parts)
+    (branch, paths)
 }
 
 #[cfg(test)]

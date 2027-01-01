@@ -17,8 +17,7 @@ use studio::extrusion::{Entity, Loop, Path, Role, loop_role};
 /// `brim_type` and what decides the width of an automatic one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Settings {
-    /// Wider, the higher and the narrower an object is, and none below 5 mm. Only Studio's
-    /// routing prints it.
+    /// Wider, the higher and the narrower an object is, and none below 5 mm.
     pub auto: bool,
     /// Between an object and its brim.
     pub gap_um: u32,
@@ -30,7 +29,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto: false, gap_um: 0, adhesion_permille: 1000, support_mm_s: Speed::ZERO }
+        Self { auto: true, gap_um: 0, adhesion_permille: 1000, support_mm_s: Speed::new(80) }
     }
 }
 

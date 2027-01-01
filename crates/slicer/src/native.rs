@@ -20,7 +20,7 @@ pub use brim::Settings as BrimSettings;
 pub(crate) use brim::{BrimAreas, BrimBranch, Brims, Standing};
 pub(crate) use fan::{Blown, Fan};
 pub(crate) use fills::FillBranch;
-pub(crate) use motion::{Grounds, LayerMarks, MotionSource, Moves, Script, Travels};
+pub(crate) use motion::{Grounds, LayerMarks, MotionSource, Script, Travels};
 pub(crate) use pace::{MoveRates, Pace, Paced};
 pub(crate) use project::{Source, branch};
 pub(crate) use route::{Ordered, RouteBranch, Start, Strand, Strokes, one_by_one};
@@ -42,55 +42,6 @@ use studio::Flow;
 use studio::extrusion::{Collection, Entity, Path};
 use studio::motion::Overhangs;
 use studio::surfaces::Surface;
-
-/// Why a plate keeps the paths of the µm grid: the first object that Studio's algorithms do
-/// not cover, and the first of its settings that they do not know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Obstacle {
-    pub object: mesh::ObjectId,
-    /// In plain words, by the names that the app gives to the settings.
-    pub reason: &'static str,
-}
-
-impl Obstacle {
-    /// The first one in the settings of the visible objects. The arguments are those of a plan.
-    #[must_use]
-    pub fn in_settings(
-        plate: &mesh::Plate,
-        defaults: Strength,
-        overrides: &std::collections::HashMap<mesh::ObjectId, crate::Overrides>,
-        planning: Planning,
-    ) -> Option<Self> {
-        plate.objects().iter().filter(|o| o.visible).find_map(|o| {
-            let overrides = overrides.get(&o.id).copied().unwrap_or_default();
-            let mut planning = planning;
-            overrides.apply_shells(&mut planning);
-            let reason = unsupported(&planning, &overrides.resolve(defaults))?;
-            Some(Self { object: o.id, reason })
-        })
-    }
-}
-
-/// The first setting that keeps an object from Studio's algorithms, because Studio has nothing like
-/// it. See "Options of our own" in `docs/studio-ledger.md`.
-fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
-    [
-        (p.routing != crate::Routing::Studio, "Path order is not Studio"),
-        (p.travel != crate::Travel::Direct, "Travel always lifts"),
-        (p.seam == crate::Seam::Front, "Wall seam is Front"),
-        (p.bead_shape != crate::BeadShape::Rounded, "Bead shape is not Rounded"),
-        (
-            strength.infill_connections != crate::InfillConnections::Studio,
-            "Max infill turn is not Auto",
-        ),
-        (!p.bridges.enabled, "Bridge detection is off"),
-        (p.surfaces.is_none(), "The process has no skin patterns"),
-        (p.classic.is_none(), "The process has no Classic walls"),
-        (p.section_xy != crate::SectionXY::Centered, "The process cuts from the mesh origin"),
-    ]
-    .into_iter()
-    .find_map(|(rules_out, reason)| rules_out.then_some(reason))
-}
 
 /// What a stage says about settings that reach it with its input. They are part of the key there,
 /// for the layers that need them.

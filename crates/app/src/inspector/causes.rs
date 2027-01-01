@@ -62,8 +62,6 @@ type Outputs = HashMap<(Place, LayerId), Cause>;
 #[derive(Default)]
 pub(super) struct Causes {
     outputs: Outputs,
-    /// If only one of the two previews is in Studio's order.
-    order: Option<String>,
 }
 
 /// The names of a cause.
@@ -71,7 +69,6 @@ pub(super) struct Names {
     pub settings: Option<String>,
     /// What else has changed.
     pub other: Option<String>,
-    pub of_order: bool,
 }
 
 /// The stages of a preview by their numbers, each with the objects that it reads.
@@ -257,15 +254,7 @@ impl Causes {
         let mut behind = reports.map(|r| Behind::new(&r.run, join));
         let count = before.layers.len().min(now.layers.len());
         outputs.extend(results(&traces, &mut behind, None, count));
-        let reason = |r: &Report| r.plan.obstacle.map_or("", |o| o.reason);
-        let order = (before.plan.studio.is_some() != now.plan.studio.is_some()).then(|| {
-            match (reason(before), reason(now)) {
-                ("", "") => "Studio's path order".into(),
-                ("", now) => format!("Studio's path order ({now})"),
-                (before, _) => format!("Studio's path order (was: {before})"),
-            }
-        });
-        Self { outputs, order }
+        Self { outputs }
     }
 
     pub fn names(&self, place: Place, id: LayerId) -> Names {
@@ -279,8 +268,8 @@ impl Causes {
             // Another profile can edit most of them.
             n => Some(format!("{} and {} more", names[..2].join(", "), n - 2)),
         };
-        let other = stage.map(|(_, name)| self.order.clone().unwrap_or_else(|| name.into()));
-        Names { settings, other, of_order: self.order.is_some() }
+        let other = stage.map(|(_, name)| name.into());
+        Names { settings, other }
     }
 }
 

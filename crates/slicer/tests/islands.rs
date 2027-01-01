@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     Action, Fill, IslandAudit, LayerId, MoveKind, Overrides, OwnSpeed, Planning, Report, Seam, Slicer, Speed,
-    Strength, SupportSettings, WarningKind,
+    Strength, WarningKind,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -27,7 +27,6 @@ fn plate(model: Mesh) -> Plate {
 
 fn settings() -> Planning {
     Planning {
-        support_check: Some(Default::default()),
         infill_overlap_percent: 15,
         ..prints::planning()
     }
@@ -51,7 +50,6 @@ fn fast() -> Planning {
 fn run_with(s: &Slicer, p: &Plate, o: Planning) -> Report {
     let plan = s.plan_with(p, Default::default(), Default::default(), &Default::default(), o);
     let r = s.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
-    assert!(r.plan.branches.iter().all(|b| b.is_native()));
     assert!(r.flow_audit().unwrap().issues.is_empty());
     r
 }
@@ -61,7 +59,7 @@ fn run(p: &Plate) -> Report {
 }
 
 fn audit(r: &Report, layer: usize) -> &IslandAudit {
-    let support = r.plan.branches[0].support.as_ref().unwrap();
+    let support = &r.plan.branches[0].support;
     r.run.layer_output(&support.islands, LayerId(layer)).unwrap()
 }
 
@@ -190,7 +188,7 @@ fn bridges_need_something_below_both_ends() {
     let s = Slicer::default();
     let shelf = prints::plate_with("shelf", include_bytes!("studio/shelf.stl"));
     let of_profile = |p: &Plate| {
-        let planning = Planning { support_check: Some(Default::default()), ..prints::x1_carbon() };
+        let planning = prints::x1_carbon();
         let strength = Strength { infill_degrees: 45, ..prints::standard() };
         let plan = prints::plan_for_x1_carbon(&s, p, strength, 0.2, planning);
         s.slice(plan, &AtomicBool::new(false)).unwrap()
@@ -226,7 +224,7 @@ fn support_reuses_local_geometry_and_rechecks_only_affected_parts() {
     };
     let computed = |r: &Report, i: usize| {
         r.run
-            .stats(&r.plan.branches[i].support.as_ref().unwrap().islands.node)
+            .stats(&r.plan.branches[i].support.islands.node)
             .computed
     };
     let cantilevers = |r: &Report| kinds(r).iter().filter(|&&kind| kind == WarningKind::Cantilever).count();
@@ -234,13 +232,6 @@ fn support_reuses_local_geometry_and_rechecks_only_affected_parts() {
     assert_eq!(cantilevers(&r), 2);
     assert!(computed(&r, 0) + computed(&r, 1) > 0);
     let mut options = settings();
-    options.support_check = Some(SupportSettings {
-        max_cantilever_um: 13000,
-        ..Default::default()
-    });
-    let r = preview(&p, options, Default::default());
-    assert_eq!(cantilevers(&r), 0);
-    assert_eq!(computed(&r, 0) + computed(&r, 1), 0);
     assert_eq!(r.run.stats(&r.plan.validation.node).computed, 1);
     p.get_mut(a).unwrap().offset[0] += 1.;
     options.machine.speed.wall_mm_s = Speed::new(50);

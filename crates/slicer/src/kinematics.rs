@@ -1,7 +1,7 @@
 //! Cartesian motion in mm and seconds. Limits depend on the directed path,
 //! independently of the filament, requested feed rates and build volume.
 use crate::{PrintPlan, SpeedPlan};
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Result, Stage};
 use std::hash::{Hash, Hasher};
 
 /// XY dimensions come from the plate. A profile holds the rest of the
@@ -216,62 +216,37 @@ impl Hash for MotionTotals {
 pub struct KinematicPlan {
     pub totals: MotionTotals,
     pub moves: Vec<Motion>,
-    pub(crate) feeds: Artifact<Feeds>,
     pub axis_limited: usize,
     pub acceleration_limited: usize,
     pub flow_limited: usize,
     pub slowed_moves: usize,
-    /// Sorted (move boundary, milliseconds) cooling waits.
-    pub waits: Vec<(usize, u32)>,
-}
-impl KinematicPlan {
-    pub fn waiting_seconds(&self) -> f64 {
-        self.waits.iter().map(|(_, ms)| f64::from(*ms) / 1000.).sum()
-    }
 }
 
-#[derive(Hash)]
+/// The motion that a printer makes of the moves, which stops where the filament moves alone.
 pub(crate) struct Kinematics {
     pub junction_deviation_um: u32,
 }
-impl Stage for Kinematics {
-    type Input = (
-        Artifact<(Artifact<MotionLimits>, Artifact<SpeedPlan>)>,
-        Artifact<Vec<usize>>,
-    );
-    type Output = KinematicPlan;
-    const NAME: &'static str = "Kinematics";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
+impl Kinematics {
+    pub(crate) fn settings(&self) -> String {
         format!(
             "Trapezoidal · {:.3} mm junction deviation",
             self.junction_deviation_um as f64 / 1000.
         )
     }
-    fn run(&self, input: &Self::Input) -> Result<KinematicPlan> {
-        let (limits, speeds) = &*input.0;
-        self.solve(limits, speeds, &input.1, None)
-    }
-    fn bytes(p: &KinematicPlan) -> usize {
+    pub(crate) fn bytes(p: &KinematicPlan) -> usize {
         p.moves.capacity() * size_of::<Motion>()
-            + p.feeds.0.capacity() * size_of::<f64>()
-            + p.waits.capacity() * size_of::<(usize, u32)>()
     }
-}
-impl Kinematics {
     pub(crate) fn solve(
         &self,
         limits: &MotionLimits,
         speeds: &SpeedPlan,
         stops: &[usize],
-        caps: Option<&[f64]>,
     ) -> Result<KinematicPlan> {
         let n = limits.len();
         if speeds.len() != n {
             return Err("Speed and limit counts disagree".into());
         }
-        let feed =
-            |i: usize| caps.map_or_else(|| limits[i].velocity_mm_s.min(speeds[i].actual_mm_s), |v| v[i]);
+        let feed = |i: usize| limits[i].velocity_mm_s.min(speeds[i].actual_mm_s);
         // Work in squared velocity. The two outer junctions are at rest.
         let mut junction = vec![0.; n + 1];
         let deviation = self.junction_deviation_um as f64 / 1000.;
@@ -328,7 +303,6 @@ impl Kinematics {
             plan.acceleration_limited += usize::from(peak2 < ceiling * ceiling);
             plan.totals.requested_mm_s = plan.totals.requested_mm_s.max(rate.requested_mm_s);
         }
-        plan.feeds = Artifact::new(Feeds(plan.moves.iter().map(|m| m.feed_mm_s).collect()));
         Ok(plan)
     }
 }
@@ -368,12 +342,7 @@ mod tests {
             };
             points.len()
         ];
-        let input = Artifact::new((Artifact::new(limits), Artifact::new(speeds)));
-        Kinematics {
-            junction_deviation_um: deviation,
-        }
-        .run(&(input, Artifact::new(stops.to_vec())))
-        .unwrap()
+        Kinematics { junction_deviation_um: deviation }.solve(&limits, &speeds, stops).unwrap()
     }
 
     fn near(a: f64, b: f64) {

@@ -7,9 +7,7 @@ use super::{
 };
 use crate::reads::Reads;
 use crate::settings::on;
-use crate::{
-    BeadShape, Density, Heights, OptionKey, Planning, SparsePattern, Strength, Switch, TopPattern,
-};
+use crate::{Density, Heights, OptionKey, Planning, SparsePattern, Strength, Switch, TopPattern};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage};
 use studio::extrusion::Entity;
 use studio::fill::group::{Choice, Flows, groups};
@@ -73,7 +71,7 @@ pub(super) struct Filling {
 
 impl Fillers {
     pub fn new(planning: &Planning, strength: Strength, heights: Heights) -> Self {
-        let surfaces = planning.surfaces.expect("supported settings have typed surfaces");
+        let surfaces = planning.surfaces;
         let density = strength.density;
         Self {
             density,
@@ -193,9 +191,9 @@ impl Fillers {
     }
 
     /// Names what a stage reads of its `Filling`.
-    pub fn bind(&self, node: &Node, widths: Widths, shape: BeadShape, reads: &mut Reads) {
+    pub fn bind(&self, node: &Node, widths: Widths, reads: &mut Reads) {
         use OptionKey::*;
-        reads.lines(node, shape, |first| {
+        reads.lines(node, |first| {
             let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop];
             if self.bridges && !first {
                 keys.extend([BridgeFlow, ThickBridges]);
@@ -428,7 +426,7 @@ impl FillBranch {
         let (lines, narrow) = (fillers.describe(), on(fillers.narrow));
         let told = format!("{lines} · narrow fill {narrow} · {}", widths.describe_bridges());
         let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills(Told(told)));
-        fillers.bind(&groups.node, widths, planning.bead_shape, reads);
+        fillers.bind(&groups.node, widths, reads);
         reads.switches(&groups.node, &[Switch::NarrowFill]);
         let sparse_phases = fillers.sparse_phases(places, &filling);
         let areas = groups.zip(&surfaces.fill).zip(&sparse_phases);

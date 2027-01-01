@@ -32,14 +32,10 @@ impl CodeInspector {
         }
         let index = current?;
         let motion = code.line_for_move(index)?;
-        if self.filament
-            && let Some(previous) = motion.checked_sub(1)
-            && code.move_for_line(previous) == Some(index)
-            && code.line(previous).is_some_and(|s| s.starts_with("G1 E"))
-        {
-            return Some(previous);
-        }
-        Some(motion)
+        // Lines with an acceleration or a speed can follow the one with the filament.
+        let mut own = (0..motion).rev().take_while(|&line| code.move_for_line(line) == Some(index));
+        let filament = own.find(|&line| code.line(line).is_some_and(|s| s.starts_with("G1 E")));
+        filament.filter(|_| self.filament).or(Some(motion))
     }
 
     pub fn follow(&mut self, code: &Gcode, index: usize, filament: bool) {
@@ -204,11 +200,7 @@ impl Slicer {
         self.code_inspector
             .select_event(index, line.or_else(|| r.gcode.line_for_event(index)));
         self.playback.current = None;
-        // A dwell belongs to the layer that just ended, even if a different
-        // object starts at the same move boundary.
-        let at = if matches!(event.action, slicer::JobAction::Dwell { .. })
-            || event.phase == slicer::JobPhase::Shutdown
-        {
+        let at = if event.phase == slicer::JobPhase::Shutdown {
             event.before_move.saturating_sub(1)
         } else {
             event.before_move
@@ -623,6 +615,8 @@ mod tests {
             engine.slice(plan, &AtomicBool::new(false)).unwrap()
         };
         let mut options = slicer::Planning::default();
+        // A wipe would pull the filament back while it moves.
+        options.wipe.enabled = false;
         let initial = run(options);
         let mut inspector = CodeInspector {
             open: true,
@@ -658,7 +652,10 @@ mod tests {
             let i = event.before_move;
             let xyz = initial.gcode.line_for_move(i).unwrap();
             inspector.follow(&initial.gcode, i, true);
-            assert_eq!(inspector.line(&initial.gcode, Some(i)), Some(xyz - 1));
+            let line = inspector.line(&initial.gcode, Some(i)).unwrap();
+            let text = if event.delta_nm < 0 { "G1 E-.8 F1800" } else { "G1 E.8 F1800" };
+            assert_eq!(initial.gcode.line(line), Some(text));
+            assert!(line < xyz);
             inspector.follow(&initial.gcode, i, false);
             assert_eq!(inspector.line(&initial.gcode, Some(i)), Some(xyz));
             assert_eq!(inspector.line(&initial.gcode, None), None);

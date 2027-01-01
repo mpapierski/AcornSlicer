@@ -10,7 +10,6 @@ use crate::{
     stages::{Normalize, Rectilinear},
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
-pub use surfaces::{SurfaceSettings, TopPattern};
 pub(crate) use surfaces::{Faces, Prepare, opened_face};
 
 #[derive(Clone, Copy, Hash)]

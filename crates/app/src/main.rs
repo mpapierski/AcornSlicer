@@ -201,7 +201,6 @@ struct Slicer {
     pipeline_open: bool,
     summary_scroll: gpui::ScrollHandle,
     inspection: Option<inspector::Selection>,
-    route_index: Option<usize>,
     procedure_view: inspector::ProcedureView,
     graph_object: Option<ObjectId>,
     warning_index: usize,
@@ -271,7 +270,6 @@ impl Slicer {
             pipeline_open: true,
             summary_scroll: gpui::ScrollHandle::new(),
             inspection: None,
-            route_index: None,
             procedure_view: Default::default(),
             graph_object: None,
             warning_index: 0,
@@ -557,7 +555,6 @@ impl Slicer {
         let previous_top_z = self.viewed_z().or(self.slices.anchor_z.take());
         self.slices.anchor_z = None;
         let last = shown.saturating_sub(1);
-        self.route_index = None;
         self.top_layer = match previous_top_z {
             None => last,
             Some(z) => sliced.layers[..shown]
@@ -597,9 +594,6 @@ impl Slicer {
             self.graph_object = sliced.plan.branches.first().map(|b| b.id);
             self.inspection = None;
         }
-        if self.inspection == Some(inspector::Selection::Slowdown) && !inspector::slows(&sliced) {
-            self.inspection = Some(inspector::Selection::Kinematics);
-        }
         self.refresh_procedure_selection(&sliced);
         self.slices.file = file;
         self.replace_report(Some(Arc::new(sliced)), cx);
@@ -625,7 +619,6 @@ impl Slicer {
             self.code_inspector.clear_event();
             self.keep_end_of_inspector();
             self.top_layer = layer;
-            self.route_index = None;
             self.changed(cx);
         }
     }
@@ -727,7 +720,6 @@ impl Slicer {
                 OptionKey::ThinWalls => local.detect_thin_wall = None,
                 OptionKey::OverhangWalls => local.detect_overhang_wall = None,
                 OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
-                OptionKey::InfillConnectionLength => local.infill_connections = None,
                 OptionKey::WallSeam => local.seam = None,
                 OptionKey::SeamsAvoidOverhangs => local.seam_placement_away_from_overhangs = None,
                 OptionKey::BridgeAngle => local.bridge_angle_degrees = None,
@@ -1505,32 +1497,7 @@ impl Slicer {
     /// over it to step. Settings with `names()` have buttons instead.
     fn render_settings(&self, group: OptionGroup, cx: &mut Context<Self>) -> impl IntoElement {
         let mut g = settings_group(group.title());
-        let o = &self.options;
-        let obstacle = slicer::Obstacle::in_settings(&self.plate, o.strength, &self.overrides, o.planning);
         for key in group.keys() {
-            if matches!(
-                key,
-                OptionKey::ThinWalls
-                    | OptionKey::OverhangWalls
-                    | OptionKey::GapFilter
-                    | OptionKey::GapSpeed
-                    | OptionKey::SingleTopWall
-                    | OptionKey::SingleFirstWall
-                    | OptionKey::TopAreaThreshold
-            ) && self.options.planning.classic.is_none()
-            {
-                continue;
-            }
-            if matches!(
-                key,
-                OptionKey::MinimumSparseArea
-                    | OptionKey::MonotonicTop
-                    | OptionKey::MonotonicBottom
-                    | OptionKey::MonotonicSubTop
-            ) && self.options.planning.surfaces.is_none()
-            {
-                continue;
-            }
             if matches!(key, OptionKey::AuxiliaryFan | OptionKey::AuxiliaryOffLayers)
                 && self.options.planning.job.auxiliary_fan.is_none()
             {
@@ -1570,7 +1537,6 @@ impl Slicer {
                     OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
                     OptionKey::OverhangWalls => o.detect_overhang_wall.is_some(),
                     OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
-                    OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
                     OptionKey::WallSeam => o.seam.is_some(),
                     OptionKey::SeamsAvoidOverhangs => o.seam_placement_away_from_overhangs.is_some(),
                     OptionKey::BridgeAngle => o.bridge_angle_degrees.is_some(),
@@ -1662,29 +1628,12 @@ impl Slicer {
             if !names.is_empty() {
                 g = g.child(self.choices(key, object, &options, cx));
             }
-            // Other algorithms make the bridges of all objects alike.
-            let bridge = local
-                && matches!(key, OptionKey::BridgeAngle | OptionKey::BridgeFlow | OptionKey::ThickBridges);
-            if let Some(obstacle) = obstacle.filter(|_| bridge || key.needs_studio(&options)) {
-                let why = inspector::obstacle_text(obstacle, &self.plate);
-                let effect = match key {
-                    OptionKey::MonotonicTop => "Rectilinear",
-                    OptionKey::WallSeam => "Rear",
-                    _ => "No effect",
-                };
-                let note = format!("{effect} without Studio's algorithms · {why}");
-                g = g.child(hint(note).text_color(rgb(WARN)));
-            }
         }
         if group == OptionGroup::Strength {
             g = g.child(self.shell_controls(cx));
         }
         if group == OptionGroup::Cooling {
-            // Studio's cooling and ours read it the other way round.
-            g = g.child(hint(match obstacle {
-                None => "With a zero fan threshold, layers that take longer than the minimum layer time have the minimum fan.",
-                Some(_) => "A zero fan threshold uses the maximum after the initial layers.",
-            }));
+            g = g.child(hint("With a zero fan threshold, layers that take longer than the minimum layer time have the minimum fan."));
             g = g.child(hint("A zero minimum layer time disables slowdown."));
         }
         g

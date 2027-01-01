@@ -121,7 +121,7 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) {
 fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl FnMut(usize)) {
     let LayerPaths {
         walls,
-        wall_cuts,
+        starts,
         wall_beads,
         gaps,
         sparse,
@@ -131,13 +131,8 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
         internal,
         external,
     } = paths;
-    for (i, wall) in walls.loops.iter().enumerate() {
-        let stroke = |s| Stroke::new(s, wall_beads.strand(wall, s).1);
-        if let Some(starts) = wall_cuts {
-            out.extend(starts[i].pieces(wall).map(stroke));
-        } else {
-            out.extend(crate::geometry::edges(&wall.points).map(stroke));
-        }
+    for (wall, start) in walls.loops.iter().zip(starts.iter()) {
+        out.extend(start.pieces(wall).map(|s| Stroke::new(s, wall_beads.strand(wall, s).1)));
         wall_end(out.len());
     }
     for thin in [true, false] {

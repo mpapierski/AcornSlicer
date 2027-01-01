@@ -4,88 +4,11 @@
 //! (Bambu Lab, Prusa Research and contributors). Prove each directed fill
 //! gap in object space. Match it to a placed transfer before wiping.
 use crate::{
-    Branch, LayerPort, LocalOrder, Planning, Point, Regions, RetractionPlan, RetractionSettings,
-    Segment, TransferPlan, Travel, WallPaths,
+    Regions, Segment, WallPaths,
     geometry::{self, cross, edges},
-    planning::LayerPaths,
     stages::Normalize,
 };
-use pipeline::{Artifact, Boundary, Port, Result, Stage, Window};
-
-impl Planning {
-    pub fn check_infill_links(&self) -> bool {
-        self.reduce_infill_retraction
-            && self.travel == Travel::Direct
-            && self.machine.retraction.distance_um > 0
-    }
-
-    /// Studio uses the nominal inner width at every perimeter, even on
-    /// a layer with only an outer perimeter. Fall back to the nozzle.
-    pub fn wall_proximity_um(&self) -> u32 {
-        if self.widths.inner_unset {
-            self.bridges.nozzle_um
-        } else {
-            self.widths.inner_um
-        }
-    }
-
-    /// Whether the printer looks at the first layer before it starts the second.
-    pub(crate) fn scans_first_layer(&self) -> bool {
-        self.profile.controller.is_some() && self.job.firmware.scan_first_layer
-    }
-}
-
-pub(crate) fn build(
-    b: &mut Branch,
-    order: &LayerPort<LocalOrder>,
-    paths: &LayerPort<LayerPaths>,
-    walls: &LayerPort<WallPaths>,
-    p: Planning,
-    reads: &mut crate::reads::Reads,
-) {
-    use crate::OptionKey::*;
-    let strength = b.strength;
-    let below = i32::from(strength.bottom_layers > 0);
-    let above = i32::from(strength.top_layers > 0);
-    let outer = p.widths.outer_um;
-    let regions = b
-        .regions
-        .window(-below..=above, Boundary::Empty)
-        .unwrap()
-        .map_first(
-            Internal(p.widths.first_um.unwrap_or(outer)),
-            Internal(outer),
-        );
-    reads.bind(&regions.node, [TopLayers, BottomLayers, OuterWidth]);
-    if p.widths.first_um.is_some() {
-        reads.first(&regions.node, [TopLayers, BottomLayers, FirstWidth]);
-    }
-    let gaps = order
-        .zip(paths)
-        .derive("Fill gaps", |(order, paths)| paths.fill_gaps(order));
-    let bounds = regions.zip(walls);
-    let crossings = gaps.zip(&bounds).map(CheckCrossings {
-        enabled: strength.density > crate::Density::NONE,
-    });
-    reads.bind(&crossings.node, [Infill]);
-    let minimum = p.machine.retraction.min_travel_um;
-    let links = crossings
-        .zip(&bounds)
-        .derive("Clear fill gaps", |(checked, bounds)| {
-            (
-                checked.clear.clone(),
-                (!checked.clear.is_empty()).then(|| bounds.clone()),
-            )
-        })
-        .map(CheckLinks {
-            minimum,
-            proximity: p.wall_proximity_um(),
-        });
-    reads.bind(&links.node, [InnerWidth, MinTravel]);
-    b.internal_regions = Some(regions);
-    b.infill_crossings = Some(crossings);
-    b.infill_links = Some(links);
-}
+use pipeline::{Artifact, Result, Stage, Window};
 
 // Unlike the fill partition, these surfaces use the immediate neighbours
 // only. A buried skin, bridge landing or shell can be internal even when
@@ -293,63 +216,6 @@ impl Stage for CheckLinks {
     fn bytes(out: &InfillLinks) -> usize {
         out.eligible.capacity() * size_of::<Segment>()
     }
-}
-
-pub(crate) fn link(
-    branches: &[Branch],
-    placements: &Port<Vec<crate::Placement>>,
-    transfers: &Port<TransferPlan>,
-    settings: RetractionSettings,
-) -> Port<RetractionPlan> {
-    let local = Port::gather(
-        branches
-            .iter()
-            .map(|b| b.infill_links.as_ref().unwrap().all())
-            .collect(),
-    );
-    transfers
-        .zip(&placements.zip(&local))
-        .then(Reduce { settings })
-}
-
-#[derive(Hash)]
-struct Reduce {
-    settings: RetractionSettings,
-}
-impl Stage for Reduce {
-    type Input = (
-        Artifact<TransferPlan>,
-        Artifact<crate::PlacedLayers<InfillLinks>>,
-    );
-    type Output = RetractionPlan;
-    const NAME: &'static str = "Retraction";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
-        format!("{} · reduce within internal fill", self.settings.settings())
-    }
-    fn run(&self, (plan, layers): &Self::Input) -> Result<Self::Output> {
-        let lookup = crate::placed_layers(layers)?;
-        self.settings.plan(plan, |t| eligible(&t.gap, &lookup))
-    }
-    fn bytes(out: &Self::Output) -> usize {
-        RetractionSettings::bytes(out)
-    }
-}
-
-pub(crate) fn eligible(
-    gap: &crate::Gap,
-    lookup: &std::collections::BTreeMap<mesh::ObjectId, (Point, &crate::LayerStack<InfillLinks>)>,
-) -> Result<bool> {
-    let Some((id, layer)) = gap.fill_pair else {
-        return Ok(false);
-    };
-    if lookup.is_empty() {
-        return Ok(false);
-    }
-    let &([x, y], stack) = lookup.get(&id).ok_or("Missing infill geometry")?;
-    let links = stack.at(layer).ok_or("Missing infill layer")?;
-    let segment = [gap.from, gap.to].map(|[a, b, _]| [a - x, b - y]);
-    Ok(links.eligible.binary_search(&segment).is_ok())
 }
 
 #[cfg(test)]

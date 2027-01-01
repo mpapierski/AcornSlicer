@@ -23,7 +23,7 @@ fn layers(r: &Report) -> impl Iterator<Item = LayerId> + use<> {
 
 /// All stages with results, those of the plate last.
 fn stages(r: &Report) -> Vec<&StageView> {
-    let of_plate = r.plan.studio.as_ref().unwrap().all();
+    let of_plate = r.plan.studio.all();
     r.plan.branches.iter().flat_map(|b| b.stage_views()).chain(of_plate).collect()
 }
 
@@ -92,7 +92,7 @@ fn surfaces_cover_the_areas_that_features_show() {
             ("Surface types", Look::Top, &b.top_mask),
             ("Sub-top surfaces", Look::Top, &b.top_area),
             ("Sub-top surfaces", Look::Sparse, &b.sparse_area),
-            ("Sub-top surfaces", Look::InnerBridge, b.bridge_areas(true).unwrap()),
+            ("Sub-top surfaces", Look::InnerBridge, b.bridge_areas(true)),
         ] {
             let drawing = stage(&r, name).result(&r.run, id).unwrap().drawing();
             assert!(!drawing.on_plate, "{name}");
@@ -185,7 +185,7 @@ fn objects_printed_one_by_one_show_their_own_paths() {
             *printed.entry((m.object, m.layer)).or_default() += x.hypot(y);
         }
     }
-    let studio = r.plan.studio.as_ref().unwrap();
+    let studio = &r.plan.studio;
     assert_eq!(studio.all().count(), 6 * plate.objects().len());
     let mut heights = BTreeSet::new();
     for b in &r.plan.branches {

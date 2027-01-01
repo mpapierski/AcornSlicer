@@ -72,6 +72,26 @@ fn seams_have_the_four_positions_of_studio_and_its_default() {
     assert_eq!(seam(&r, "Other", "random"), Random);
 }
 
+/// An earlier version of ours had such a seam. A process that names it still works, and says what
+/// it has instead.
+#[test]
+fn a_seam_at_the_front_becomes_the_default_of_studio() {
+    let mut front = ours("Front");
+    front["seam_position"] = json!("front");
+    let r = Bundle::new().load(vec![("process", ours("Usual")), ("process", front)]);
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    let [usual, front] = ["Usual", "Front"].map(|name| &r.processes[&id(name)]);
+    assert_eq!(format!("{:?}", front.data), format!("{:?}", usual.data));
+    assert_eq!(usual.meta.diagnostics, [""; 0]);
+    assert_eq!(front.meta.diagnostics, ["Unsupported seam_position · front, aligned instead"]);
+    assert!(front.meta.origins[&OptionKey::WallSeam].contains("aligned"));
+}
+
+/// A process without what Studio takes if it is open, and we do not have.
+fn ours(name: &str) -> Value {
+    json!({"name":name,"sparse_infill_pattern":"grid","skirt_loops":"0","wall_generator":"classic"})
+}
+
 /// Studio does not ask who made a process either.
 #[test]
 fn processes_of_every_vendor_have_the_same_defaults() {
@@ -233,23 +253,23 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::SliceClosingRadius], "Foundation");
     assert_eq!(
         a.options.planning.classic,
-        Some(slicer::ClassicSettings {
+        slicer::ClassicSettings {
             detect_thin_wall: true,
             detect_overhang_wall: false,
             filter_out_gap_fill_um: 320,
             top_one_wall: slicer::TopOneWall::Topmost,
             top_area_threshold_percent: 175,
             only_one_wall_first_layer: true,
-        })
+        }
     );
     assert_eq!(
         a.options.planning.surfaces,
-        Some(slicer::SurfaceSettings {
+        slicer::SurfaceSettings {
             minimum_sparse_area_milli_mm2: 9_250,
             top_pattern: slicer::TopPattern::MonotonicLines,
             monotonic_bottom: true,
             monotonic_sub_top: true,
-        })
+        }
     );
     assert_eq!(&*a.origins[&OptionKey::MonotonicTop], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::MonotonicSubTop], "Foundation");
@@ -268,6 +288,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
     let mut edited = job.clone();
+    edited.overrides.sequence = Some(slicer::Sequence::ByObject);
     let mut opts = a.options;
     opts.planning.seam_placement_away_from_overhangs = false;
     edited.overrides.capture(OptionKey::SeamsAvoidOverhangs, &opts);
@@ -284,6 +305,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let resolved = r.resolve(&edited).unwrap();
     assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
     assert_eq!(&*resolved.origins[&OptionKey::WallSeam], "Job override");
+    assert_eq!(resolved.options.planning.sequence, slicer::Sequence::ByObject);
+    assert_eq!(resolved.inherited.planning.sequence, slicer::Sequence::ByLayer);
     assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
     assert!(resolved.inherited.planning.seam_placement_away_from_overhangs);
     assert_eq!(resolved.options.planning.seam_gap_um, 0);
@@ -999,7 +1022,7 @@ fn walls_follow_the_process() {
         let (r, a) = studio(json!({}), process, json!({}));
         assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
         let (walls, p) = (a.options.strength.walls, a.options.planning);
-        let detect = p.classic.unwrap().detect_overhang_wall;
+        let detect = p.classic.detect_overhang_wall;
         let of = (walls, p.slice_closing_radius_um, p.wall_resolution.max_deviation_um, detect);
         assert_eq!(of, expected);
         assert_eq!(&*a.origins[&OptionKey::OverhangWalls], origin);

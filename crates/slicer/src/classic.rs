@@ -26,33 +26,7 @@ use crate::{
 pub use paths::{GapPath, GapPaths};
 pub(crate) use paths::{StartLoops, exits};
 use pipeline::{Artifact, LayerPort, Result, Stage};
-pub use top::{TopOneWall, TopWallAreas, TopWallBranch};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ClassicSettings {
-    pub top_one_wall: TopOneWall,
-    pub top_area_threshold_percent: u16,
-    pub only_one_wall_first_layer: bool,
-    /// Optional single tracks where even the outer loop cannot fit.
-    pub detect_thin_wall: bool,
-    /// Apply the bridge strand to full overhangs independently of feed settings.
-    pub detect_overhang_wall: bool,
-    /// Minimum gap path length after extending and pruning the skeleton.
-    pub filter_out_gap_fill_um: u32,
-}
-
-impl Default for ClassicSettings {
-    fn default() -> Self {
-        Self {
-            detect_thin_wall: false,
-            detect_overhang_wall: true,
-            filter_out_gap_fill_um: 0,
-            top_one_wall: TopOneWall::Off,
-            top_area_threshold_percent: 200,
-            only_one_wall_first_layer: false,
-        }
-    }
-}
+pub use top::{TopWallAreas, TopWallBranch};
 
 #[derive(Hash, Clone, Copy)]
 pub(crate) struct OffsetSettings {
@@ -92,7 +66,7 @@ fn collapse(region: &Regions, distance: f64, radius: f64) -> Result<Regions> {
 pub(crate) struct PitchCorrection(i64);
 
 impl PitchCorrection {
-    pub fn new(shape: crate::BeadShape, height_um: u32) -> Self {
+    pub fn new(shape: crate::bead::BeadShape, height_um: u32) -> Self {
         let pitch = shape.spacing_um(i64::from(height_um), height_um);
         let scale = FinePolygons::UNITS_PER_UM;
         Self((pitch * scale as f64).floor() as i64 - pitch.round() as i64 * scale)
@@ -280,7 +254,7 @@ impl GapBranch {
 
     pub(crate) fn build(
         perimeters: &LayerPort<Perimeters>,
-        settings: ClassicSettings,
+        settings: crate::ClassicSettings,
         planning: &crate::Planning,
         density: crate::Density,
         tops: Option<&TopWallBranch>,
@@ -318,7 +292,7 @@ impl GapBranch {
             (
                 find,
                 Trace {
-                    bead: trace::GapBead::new(planning.bead_shape, height_um),
+                    bead: trace::GapBead::new(crate::bead::BeadShape::Rounded, height_um),
                     inner,
                     thin,
                     correction,
@@ -722,7 +696,7 @@ impl Stage for ProjectFill {
 #[cfg(test)]
 mod tests {
     use super::PitchCorrection;
-    use crate::BeadShape;
+    use crate::bead::BeadShape;
 
     #[test]
     fn classic_opening_uses_scaled_spacing_for_real_and_trial_walls() {

@@ -114,7 +114,7 @@ struct ScheduleCalls {
     time_lapse: bool,
 }
 impl Stage for ScheduleCalls {
-    /// Studio has its own places in each layer. Its picture shows the layer below.
+    /// The second are the places in each layer. The picture shows the layer below.
     type Input = (Artifact<Vec<LayerRun>>, Artifact<Vec<LayerMarks>>);
     type Output = Vec<ScheduledCall>;
     const NAME: &'static str = "Hook schedule";
@@ -140,14 +140,16 @@ impl Stage for ScheduleCalls {
         };
         add(MachineStart, 0, 0);
         add(FilamentStart, 0, 0);
-        for (i, run) in runs.iter().enumerate() {
-            let marks = marks.get(i);
+        if runs.len() != marks.len() {
+            return Err("Layers without the places of their procedures".into());
+        }
+        for (i, marks) in marks.iter().enumerate() {
             if self.before {
-                add(BeforeLayerChange, i, marks.map_or(run.moves.start, |marks| marks.before));
+                add(BeforeLayerChange, i, marks.before);
             }
-            add(LayerChange, i, marks.map_or(run.moves.start, |marks| marks.change));
+            add(LayerChange, i, marks.change);
             if self.time_lapse {
-                add(TimeLapse, i, marks.map_or(run.moves.end, |marks| marks.picture));
+                add(TimeLapse, i, marks.picture);
             }
         }
         add(FilamentEnd, 0, last.moves.end);
@@ -222,32 +224,28 @@ impl Part {
 
     /// At a shared boundary finish the previous layer before changing
     /// targets and announcing the next one. Stable order preserves job events.
-    /// Studio takes its picture before the layer, and a layer of its can print nothing.
-    fn order(&self, events: &[JobEvent], studio: bool) -> (usize, u8, usize) {
+    /// Studio takes its picture before the layer, which can print nothing.
+    fn order(&self, events: &[JobEvent]) -> (usize, u8, usize) {
         let before_move = self.before_move(events);
         // At a layer change, one after the other.
         let change = |layer: usize, place| (before_move, 13, 4 * layer + place);
-        // After the paths, also of layers that print nothing.
-        let end = |place: u8| if studio { 13 + place } else { place };
         let priority = match self {
-            Self::Event(i) if matches!(events[*i].action, JobAction::Dwell { .. }) => 0,
             Self::Procedure(call, _) => match call.kind {
                 MachineStart => 6,
                 FilamentStart => 8,
-                BeforeLayerChange if studio => return change(call.occurrence, 0),
-                BeforeLayerChange => 11,
+                BeforeLayerChange => return change(call.occurrence, 0),
                 LayerChange => return change(call.occurrence, 1),
-                TimeLapse if studio => return change(call.occurrence, 3),
-                TimeLapse => 1,
-                FilamentEnd => end(4),
-                MachineEnd => end(5),
+                TimeLapse => return change(call.occurrence, 3),
+                // After the paths, also of layers that print nothing.
+                FilamentEnd => 17,
+                MachineEnd => 18,
             },
             Self::Printer(line, _) => match line.place {
                 Place::After(MachineStart, _) => 7,
                 Place::After(FilamentStart, _) => 9,
                 Place::After(_, layer) => return change(layer, 2),
-                Place::Paths(_) => end(2),
-                Place::Departure => end(3),
+                Place::Paths(_) => 15,
+                Place::Departure => 16,
             },
             Self::Body => 10,
             Self::Event(_) | Self::Approach(..) => 12,
@@ -271,7 +269,6 @@ struct Compose {
     /// Parallel to the gathered expansion ports, independent of picker order.
     kinds: Vec<HookKind>,
     approach: Approach,
-    studio: bool,
 }
 impl Compose {
     fn resolve(&self, call: ScheduledCall, expansions: &[Artifact<Expansions>]) -> Result<Part> {
@@ -399,7 +396,7 @@ impl Stage for Compose {
                 }
             }
         }
-        composed.parts.sort_by_key(|part| part.order(events, self.studio));
+        composed.parts.sort_by_key(|part| part.order(events));
         Ok(composed)
     }
     fn bytes(out: &ComposedJob) -> usize {
@@ -421,7 +418,7 @@ impl Stage for Compose {
 pub struct CompositionPlan {
     pub policy: FirmwarePolicy,
     pub schedule: Port<Vec<ScheduledCall>>,
-    /// What the printer needs around the layers in any order of the paths.
+    /// What the printer needs around the layers.
     pub commands: Port<Vec<PrinterLine>>,
     pub compose: Port<ComposedJob>,
     pub progress: Port<Vec<gcode::ProgressUpdate>>,
@@ -460,10 +457,6 @@ impl Plan {
             }
             return self;
         };
-        let marks = self.written.as_ref().map_or_else(
-            || Port::source("Layers start after their moves", Artifact::default()),
-            |written| written.marks.clone(),
-        );
         // Only these ports feed composition. Other previews are evaluated
         // independently for inspection and cannot invalidate the listing.
         let mut kinds = vec![];
@@ -489,89 +482,56 @@ impl Plan {
         }
         // Those that a printer can go without. Studio writes nothing for them then.
         let [before, time_lapse] = [BeforeLayerChange, TimeLapse].map(|kind| kinds.contains(&kind));
-        let schedule = self.runs.zip(&marks).then(ScheduleCalls { before, time_lapse });
-        let commands = PrinterCommands::new(&self.planning, self.written.is_some());
-        let keys = commands.keys();
+        let schedule = self.runs.zip(&self.written.marks).then(ScheduleCalls { before, time_lapse });
+        let commands = PrinterCommands::new(&self.planning);
         let layers = |runs: &Vec<LayerRun>| runs.iter().map(|run| (run.object, run.layer)).collect::<Vec<_>>();
         let commands = self.runs.derive("Layers of the runs", layers).then(commands);
-        self.reads.bind(&commands.node, keys);
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());
         let compose = events.zip(&schedule).zip(&commands.zip(&Port::gather(ports))).then(Compose {
             kinds,
             approach: Approach::from(&self.planning),
-            studio: self.written.is_some(),
         });
         self.reads.bind(&compose.node, Approach::KEYS);
         let rates = self
             .acceleration
-            .as_ref()
-            .map(|a| a.plan.clone())
+            .clone()
             .unwrap_or_else(|| Port::source("Firmware acceleration", Artifact::default()));
         let profile = self.planning.profile;
-        // Without an acceleration for the moves the listing stays empty.
-        let accelerated = self.acceleration.as_ref().filter(|_| profile.controller.is_some());
         let controller = profile.controller.map(|c| (c, profile.axes));
         let first_fan = self.planning.job.fan.at_start();
+        let firmware = emit.firmware;
+        let listing = events
+            .zip(&compose)
+            .zip(&self.written.lines.zip(&rates))
+            .then(gcode::Listing { firmware, first_fan, controller });
+        self.reads.bind(&listing.node, listing_keys(controller.is_some()));
+        // Without an acceleration for the moves the listing stays empty.
+        let accelerated = self.acceleration.is_some() && controller.is_some();
+        let viewer = accelerated.then(|| listing.then(gcode::ReadTags));
+        // Studio reads the finished listing, with all of its procedures.
         let (mut untimed, mut time) = (None, None);
-        let viewer;
-        let progress = if let Some(written) = &self.written {
-            let firmware = emit.firmware;
-            let listing = events
-                .zip(&compose)
-                .zip(&written.lines.zip(&rates))
-                .then(gcode::Listing { firmware, first_fan, controller });
-            self.reads.bind(&listing.node, listing_keys(controller.is_some()));
-            viewer = accelerated.map(|_| listing.then(gcode::ReadTags));
-            // Studio reads the finished listing, with all of its procedures.
-            if let Some((controller, axes)) = controller {
-                let read = listing.then(gcode::EstimateTime {
-                    controller,
-                    axes,
-                    procedures: profile.procedures,
-                    first_layer_um: written.first_layer_um,
-                    tool_offset_um: firmware.tool_offset_um,
-                });
-                self.reads.bind(&read.node, LIMITS);
-                self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
-                self.gcode = listing.zip(&read).then(gcode::MarkTime);
-                untimed = Some(listing);
-                // The print has one time: the one that the marks in the listing count down.
-                let seconds = read.derive("Listing time", |t| machine::Seconds(t.seconds()[1]));
-                let peaks = self.extrusion.zip(&self.kinematics).then(machine::FindPeaks);
-                self.estimate = machine::estimate(&seconds, &peaks, &self.filament);
-                time.insert(read).select("Progress", |time| &time.updates)
-            } else {
-                self.gcode = listing;
-                Port::source("No machine limits", Artifact::default())
-            }
-        } else {
-            viewer = accelerated.and_then(|a| a.exposed.as_ref()).map(|exposed| {
-                self.print
-                    .zip(&self.runs.zip(&self.extent.layers))
-                    .zip(&exposed.zip(&self.overhangs))
-                    .then(gcode::Annotate)
+        let progress = if let Some((controller, axes)) = controller {
+            let read = listing.then(gcode::EstimateTime {
+                controller,
+                axes,
+                procedures: profile.procedures,
+                first_layer_um: self.written.first_layer_um,
+                tool_offset_um: firmware.tool_offset_um,
             });
-            let tags = viewer
-                .clone()
-                .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
-            // Progress uses final move times. Its sparse output is independent
-            // of procedure selection, appearance, E conversion and text style.
-            let progress = self
-                .kinematics
-                .zip(&self.retraction)
-                .zip(&self.notation)
-                .then(gcode::PlanProgress);
-            self.gcode = self
-                .job
-                .zip(&compose)
-                .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
-                .then(gcode::EmitComposed { emit, first_fan, controller });
-            let mut keys = listing_keys(controller.is_some());
-            keys.extend(emit.keys());
-            self.reads.bind(&self.gcode.node, keys);
-            progress
+            self.reads.bind(&read.node, LIMITS);
+            self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
+            self.gcode = listing.zip(&read).then(gcode::MarkTime);
+            untimed = Some(listing);
+            // The print has one time: the one that the marks in the listing count down.
+            let seconds = read.derive("Listing time", |t| machine::Seconds(t.seconds()[1]));
+            let peaks = self.extrusion.zip(&self.kinematics).then(machine::FindPeaks);
+            self.estimate = machine::estimate(&seconds, &peaks, &self.filament);
+            time.insert(read).select("Progress", |time| &time.updates)
+        } else {
+            self.gcode = listing;
+            Port::source("No machine limits", Artifact::default())
         };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {

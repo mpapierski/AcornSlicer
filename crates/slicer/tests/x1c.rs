@@ -86,7 +86,6 @@ fn run(s: &Slicer, plate: &Plate, settings: Planning, spec: Procedures) -> Repor
         )
         .with_procedures(spec)
         .with_replay();
-    assert!(plan.branches.iter().all(|b| b.is_native()));
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
@@ -98,7 +97,7 @@ fn ran(r: &Report) -> BTreeSet<&'static str> {
 /// With the limits of the controller, which Studio needs for the times, and with hops, without which
 /// the nozzle would leave the purge line at its height.
 fn settings() -> Planning {
-    let mut p = Planning { support_check: Some(Default::default()), ..prints::planning() };
+    let mut p = prints::planning();
     p.hop.height_um = 400;
     p.machine.retraction.on_layer_change = true;
     p.profile.controller = Some(slicer::ControllerLimits {
@@ -336,7 +335,7 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
         assert_eq!(audit.setup_commands, 4);
         assert!(audit.transitions > 0);
         assert_eq!(audit.moves, r.machine.print.moves.len());
-        let plan = r.run.output(&r.plan.acceleration.as_ref().unwrap().plan).unwrap();
+        let plan = r.run.output(r.plan.acceleration.as_ref().unwrap()).unwrap();
         let print = &r.machine.print;
         let mut counts = [0_usize; 7];
         // Where the line before ended, and its layer.
@@ -453,17 +452,6 @@ fn viewer_annotations_follow_deposited_planes_and_preserve_move_indices() {
     p.acceleration.top = 0;
     let mut r = run(&s, &block(), p, procedures(START, LAYER, END));
     valid(&r);
-    let without_checks = Planning {
-        support_check: None,
-        ..p
-    };
-    let unchecked = run(&s, &block(), without_checks, procedures(START, LAYER, END));
-    assert!(
-        unchecked
-            .checked_x1c_preview()
-            .unwrap_err()
-            .contains("shell and layer support checks")
-    );
     let text = r.checked_x1c_preview().unwrap();
     let tags = r.x1c_viewer_tags().unwrap();
     assert_eq!((tags.layers, tags.max_z_um), (5, 1000));
@@ -543,7 +531,7 @@ fn a_preview_needs_every_wall_over_air_checked() {
     let mut plate = Plate::new([256.; 2]);
     plate.add("wider", part).unwrap();
     let s = Slicer::default();
-    let settings = Planning { support_check: Some(Default::default()), ..prints::x1_carbon() };
+    let settings = prints::x1_carbon();
     let plan = || {
         prints::plan_for_x1_carbon(&s, &plate, prints::standard(), 0.2, settings)
             .with_procedures(procedures(START, LAYER, END))

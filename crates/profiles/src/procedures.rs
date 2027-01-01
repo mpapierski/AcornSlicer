@@ -5,12 +5,12 @@ use gcode_template::{Array, ScalarType, Type, Value};
 use slicer::procedures::{FirmwarePolicy, Invocation, Procedure, Procedures, Variables};
 
 /// `get_outer_wall_volumetric_speed()`, which works in single precision.
-/// Calibration stays nominal even when comparing the rectangular model.
 fn outer_wall_flow(options: &PrintOptions) -> Option<f64> {
     let height_um = (options.slice.layer_height as f64 * 1000.).round() as u32;
     let width_um = options.planning.widths.outer_um;
-    // Check the dimensions.
-    slicer::BeadShape::Rounded.area_mm2(width_um.into(), height_um).ok()?;
+    if height_um == 0 || width_um < height_um {
+        return None;
+    }
     let mm = |um: u32| (f64::from(um) / 1000.) as f32;
     let nozzle = mm(options.planning.bridges.nozzle_um);
     let flow = studio::Flow::new(mm(width_um), mm(height_um), nozzle);

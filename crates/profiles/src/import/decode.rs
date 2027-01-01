@@ -981,7 +981,6 @@ impl Reader<'_> {
                 .ok_or("Invalid density")?,
             sparse_pattern: sparse_pattern.unwrap_or_default(),
             infill_degrees,
-            infill_connections: Default::default(),
         };
         let line_width = self.number("line_width", 0, 1000.)?;
         // Studio uses the absolute process value for single-nozzle lift
@@ -1066,12 +1065,12 @@ impl Reader<'_> {
         } else {
             true
         };
-        p.surfaces = Some(slicer::SurfaceSettings {
+        p.surfaces = slicer::SurfaceSettings {
             minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
             top_pattern,
             monotonic_bottom,
             monotonic_sub_top,
-        });
+        };
         let top_one_wall = match self.text("top_one_wall_type", 0).as_deref() {
             Some("not apply") => slicer::TopOneWall::Off,
             Some("topmost") => slicer::TopOneWall::Topmost,
@@ -1087,14 +1086,14 @@ impl Reader<'_> {
         }
         // The only walls that we have. `unported()` names others.
         self.used.insert("wall_generator");
-        p.classic = Some(slicer::ClassicSettings {
+        p.classic = slicer::ClassicSettings {
             top_one_wall,
             top_area_threshold_percent: threshold as u16,
             only_one_wall_first_layer: first,
             detect_thin_wall: thin,
             detect_overhang_wall: self.flag("detect_overhang_wall").unwrap_or(true),
             filter_out_gap_fill_um: self.number("filter_out_gap_fill", 0, 1000.)?.unwrap_or(0),
-        });
+        };
         p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,
@@ -1172,7 +1171,12 @@ impl Reader<'_> {
             Some("nearest") => Seam::Nearest,
             Some("random") => Seam::Random,
             Some("back" | "rear") => Seam::Rear,
-            Some("front") => Seam::Front,
+            // Studio has no such seam. Earlier versions of ours had one.
+            Some("front") => {
+                self.note("Unsupported seam_position · front, aligned instead".into());
+                self.meta.origins.insert(WallSeam, "Studio default · aligned".into());
+                Seam::Aligned
+            }
             None => {
                 self.meta.origins.insert(WallSeam, "Studio default · aligned".into());
                 Seam::Aligned

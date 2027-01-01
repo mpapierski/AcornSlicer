@@ -173,7 +173,6 @@ pub(super) fn parts(
     match p.loop_direction {
         slicer::LoopDirection::Clockwise => project["print_in_clockwise"] = json!("1"),
         slicer::LoopDirection::CounterClockwise => project["print_in_clockwise"] = json!("0"),
-        slicer::LoopDirection::Source => {}
     }
     let auxiliary = p.job.auxiliary_fan.ok_or("Missing auxiliary fan setting")?;
     let lift = match p.hop.strategy {
@@ -182,7 +181,7 @@ pub(super) fn parts(
         slicer::HopStrategy::Slope => "Slope Lift",
         slicer::HopStrategy::Normal => "Normal Lift",
     };
-    let (pattern, degrees) = crate::printed_infill(&report.plan);
+    let (pattern, degrees) = crate::sparse_infill(o.strength);
     let process = json!({
         "auxiliary_fan":"1","additional_cooling_fan_speed":[auxiliary.percent.to_string()],
         "close_additional_fan_first_x_layers":[auxiliary.off_layers.to_string()],
@@ -194,7 +193,6 @@ pub(super) fn parts(
             slicer::Seam::Rear => "back",
             slicer::Seam::Nearest => "nearest",
             slicer::Seam::Random => "random",
-            slicer::Seam::Front => "front",
         },
         "seam_placement_away_from_overhangs":if p.seam_placement_away_from_overhangs {"1"} else {"0"},
         "seam_gap":format!("{}%", 100. * f64::from(p.seam_gap_um) / f64::from(tool.nozzle_um)),
@@ -203,14 +201,14 @@ pub(super) fn parts(
         "top_surface_pattern":"monotonicline",
         "bottom_surface_pattern":"monotonic",
         "sub_top_surface_pattern":"monotonic",
-        "minimum_sparse_infill_area": (p.surfaces.unwrap_or_default().minimum_sparse_area_milli_mm2 as f64/1000.).to_string(),
-        "top_one_wall_type":p.classic.unwrap_or_default().top_one_wall.as_str(),
-        "top_area_threshold":format!("{}%",p.classic.unwrap_or_default().top_area_threshold_percent),
-        "only_one_wall_first_layer":if p.classic.is_some_and(|s|s.only_one_wall_first_layer) {"1"} else {"0"},
+        "minimum_sparse_infill_area": (p.surfaces.minimum_sparse_area_milli_mm2 as f64/1000.).to_string(),
+        "top_one_wall_type":p.classic.top_one_wall.as_str(),
+        "top_area_threshold":format!("{}%",p.classic.top_area_threshold_percent),
+        "only_one_wall_first_layer":if p.classic.only_one_wall_first_layer {"1"} else {"0"},
         "gap_infill_speed":p.machine.speed.gap_mm_s.to_string(),
-        "filter_out_gap_fill":mm(p.classic.unwrap_or_default().filter_out_gap_fill_um).to_string(),
-        "detect_thin_wall":if p.classic.is_some_and(|s|s.detect_thin_wall) {"1"} else {"0"},
-        "detect_overhang_wall":if p.classic.is_some_and(|s|s.detect_overhang_wall) {"1"} else {"0"},
+        "filter_out_gap_fill":mm(p.classic.filter_out_gap_fill_um).to_string(),
+        "detect_thin_wall":if p.classic.detect_thin_wall {"1"} else {"0"},
+        "detect_overhang_wall":if p.classic.detect_overhang_wall {"1"} else {"0"},
         "wall_loops":o.strength.walls.to_string(),"top_shell_layers":o.strength.top_layers.to_string(),
         "bottom_shell_layers":o.strength.bottom_layers.to_string(),
         "sparse_infill_density":format!("{}%",o.strength.density.percent()),"sparse_infill_pattern":pattern,"infill_direction":degrees.to_string(),

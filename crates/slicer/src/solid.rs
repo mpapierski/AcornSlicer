@@ -736,7 +736,7 @@ mod tests {
                 &partition,
                 None,
                 377,
-                PitchCorrection::new(crate::BeadShape::Rounded, 200),
+                PitchCorrection::new(crate::bead::BeadShape::Rounded, 200),
             );
             for (i, misses) in misses.into_iter().enumerate() {
                 let run = engine

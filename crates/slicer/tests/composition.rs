@@ -81,7 +81,6 @@ fn preview(s: &Slicer, plate: &Plate, options: Planning, p: Procedures) -> Repor
             options,
         )
         .with_procedures(p);
-    assert!(plan.branches.iter().all(|b| b.is_native()));
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 

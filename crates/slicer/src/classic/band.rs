@@ -80,7 +80,7 @@ impl Stage for WithoutOverlap {
 mod tests {
     use super::*;
     use crate::{
-        BeadShape,
+        bead::BeadShape,
         classic::PitchCorrection,
         geometry::{self, FinePolygons},
     };

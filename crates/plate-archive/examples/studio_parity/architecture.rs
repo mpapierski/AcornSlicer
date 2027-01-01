@@ -29,8 +29,8 @@ use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, Plate};
 use profiles::Resolved;
 use slicer::{
-    Action, Address, Behind, Branch, DEFAULT_CACHE_BYTES, Event, Fingerprint, LayerId, Node, OptionKey, Plan,
-    PrintOptions, Report, Sequence, Slicer, VerticalShell,
+    Action, Address, Behind, DEFAULT_CACHE_BYTES, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions,
+    Report, Sequence, Slicer, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -186,10 +186,6 @@ impl Trace {
         let mut places = self.stages.keys().chain(other.stages.keys());
         let stage = places.find(|place| !same(place)).map(show);
         stage.or((self.listing != other.listing).then(|| "listing".to_owned()))
-    }
-
-    fn is_native(&self) -> bool {
-        self.report.plan.branches.iter().all(Branch::is_native)
     }
 
     fn digest(&self) -> Fingerprint {
@@ -530,9 +526,8 @@ impl Case<'_> {
                     if to == from {
                         continue;
                     }
-                    // Some values are not possible, others leave Studio's algorithms.
-                    let cold = self.cold(plate, &options).ok().filter(Trace::is_native);
-                    let Some(cold) = cold else { continue };
+                    // Some values are not possible.
+                    let Ok(cold) = self.cold(plate, &options) else { continue };
                     let what = format!("{key:?} {from} → {to}");
                     let runs = cold.stages.len();
                     if runs > TOO_MANY_RUNS {

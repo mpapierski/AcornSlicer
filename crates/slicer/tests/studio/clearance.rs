@@ -39,7 +39,6 @@ fn one_by_one() -> Planning {
 
 fn print(engine: &Slicer, plate: &Plate, planning: Planning) -> Report {
     let plan = plan_for_x1_carbon(engine, plate, standard(), 0.2, planning);
-    assert!(plan.studio.is_some());
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 

@@ -2,14 +2,14 @@
 //! executable bytes come from the replayed listing, including the vendor
 //! procedures. Inspection archives and generic jobs cannot be converted.
 use crate::{
-    check_envelope, check_profile, manifest, open_bridges, printed_infill, procedures, publish, single_placement,
+    check_envelope, check_profile, manifest, open_bridges, procedures, publish, single_placement, sparse_infill,
 };
 use mesh::Plate;
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{Job, PrintOptions, Registry, Resolved};
 use slicer::{
     ExportPlan, Frame, Gcode, IslandAudit, LayerStack, LayerTime, OwnSpeed, Plan, Planning, PlateLayout,
-    PrintJob, PrintPlan, Report, Slicer, Speed, Strength, ViewerTags,
+    PrintPlan, Report, Slicer, Speed, Strength, ViewerTags,
     replay::{Instruction, Parsed},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
@@ -59,13 +59,9 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         || w.first_um != Some(500)
         || w.first_fill_um != Some(500)
         || [w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um] != [420, 450, 420, 420, 450]
-        || p.bead_shape != slicer::BeadShape::Rounded
         || p.infill_overlap_percent != 15
         || p.elephant_foot_um != 150
         || p.wall_resolution.max_deviation_um != 12
-        || p.section_xy != slicer::SectionXY::Centered
-        || p.section_z != slicer::SectionZ::Centered
-        || p.plane_side != mesh::PlaneSide::Below
         || p.sequence != slicer::Sequence::ByLayer
         || p.bridges.nozzle_um != 400
         || p.bridges.flow_permille != 1000
@@ -85,7 +81,6 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
                 first_percent: 0,
                 full_layer: 0,
             })
-        || slow.at_floor != slicer::CoolingAtFloor::Continue
         || !slow.enabled
         || slow.min_layer_ms != 4000
         || slow.min_print_mm_s != Some(Speed::new(20))
@@ -292,14 +287,7 @@ struct Coverage {
 }
 type Spans = Vec<Artifact<LayerStack<IslandAudit>>>;
 impl Coverage {
-    fn verify(&self, layers: &[LayerTime], top: i64, job: &PrintJob, spans: &Spans) -> Decision {
-        if job
-            .events
-            .iter()
-            .any(|e| matches!(e.action, slicer::JobAction::Dwell { .. }))
-        {
-            return Err("X1C model cooling must not dwell on the last deposit".into());
-        }
+    fn verify(&self, layers: &[LayerTime], top: i64, spans: &Spans) -> Decision {
         let [stack] = spans.as_slice() else {
             return Err("Expected one support audit".into());
         };
@@ -331,10 +319,10 @@ impl Coverage {
     }
 }
 impl Stage for Coverage {
-    type Input = Pair<Pair<Vec<LayerTime>, ViewerTags>, Pair<PrintJob, Spans>>;
+    type Input = Pair<Pair<Vec<LayerTime>, ViewerTags>, Spans>;
     type Output = Decision;
     const NAME: &'static str = "Coverage";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "Reviewed spans · walls {} mm · fill {} mm",
@@ -342,8 +330,8 @@ impl Stage for Coverage {
             self.fill_um / 1000
         )
     }
-    fn run(&self, (timing, model): &Self::Input) -> Result<Decision> {
-        Ok(self.verify(&timing.0, timing.1.max_z_um, &model.0, &model.1))
+    fn run(&self, (timing, spans): &Self::Input) -> Result<Decision> {
+        Ok(self.verify(&timing.0, timing.1.max_z_um, spans))
     }
     fn bytes(out: &Decision) -> usize {
         decision_bytes(out)
@@ -491,17 +479,12 @@ fn attach(
         offset: options.planning.job.firmware.tool_offset_um,
         bed: registry.printers[&job.printer].data.machine.bed_um,
     });
-    let support = Port::gather(
-        plan.branches
-            .iter()
-            .filter_map(|b| b.support.as_ref().map(|s| s.islands.all()))
-            .collect(),
-    );
+    let support = Port::gather(plan.branches.iter().map(|b| b.support.islands.all()).collect());
     // Offline comparison bounds, not material ratings.
     let coverage = plan
         .layer_times
         .zip(c.viewer.as_ref()?)
-        .zip(&plan.job.zip(&support))
+        .zip(&support)
         .then(Coverage {
             wall_um: 19000,
             fill_um: 14000,
@@ -519,7 +502,7 @@ fn attach(
         instructions,
     ];
     let checked = plan.gcode.zip(&Port::gather(gates.clone())).then(Approve);
-    let file = checked.then(Format { infill: printed_infill(plan) });
+    let file = checked.then(Format { infill: sparse_infill(options.strength) });
     Some(ExportPlan { gates, checked, file })
 }
 

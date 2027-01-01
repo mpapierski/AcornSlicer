@@ -2,7 +2,7 @@
 //! Adapted from Bambu Studio v02.09.02.62, Fill.cpp 93–109, 460–471.
 //! One tool, rectilinear bridges. See the parent module for attribution.
 use super::{Detection, Line, Regions, Surfaces, Sweep, footprint, geometry, group_surfaces};
-use crate::BeadShape;
+use crate::bead::BeadShape;
 use pipeline::{Artifact, Result};
 
 pub(super) fn wins_equal_angle(opts: &Detection) -> bool {

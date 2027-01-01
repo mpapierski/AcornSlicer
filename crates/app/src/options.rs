@@ -105,14 +105,11 @@ impl OptionEditor for OptionKey {
             Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
             Self::AutoBrim => field("Automatic brim (0 = off)", "", 1., 0., 1., 0),
             Self::BrimGap => field("Brim gap", "mm", 0.05, 0., 2., 2),
-            Self::InfillConnectionLength => {
-                field("Max infill turn (0 = off)", "mm", 1., -1., 50., 2)
-            }
             Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
             Self::WallResolution => field("Wall resolution", "mm", 0.001, 0., 0.1, 3),
             Self::RaftGap => field("Gap to a raft (below 0 = whole layers)", "mm", 0.05, -10., 10., 4),
             Self::SeamGap => field("Wall seam gap (0 = closed)", "mm", 0.005, 0., 1., 3),
-            Self::WallSeam => field("Wall seam", "", 1., 0., 4., 0),
+            Self::WallSeam => field("Wall seam", "", 1., 0., 3., 0),
             Self::SeamsAvoidOverhangs => field("Avoid seams near overhangs", "", 1., 0., 1., 0),
             Self::LineWidth => field("Base line width (Auto lift)", "mm", 0.01, 0., 3., 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
@@ -255,8 +252,7 @@ impl OptionEditor for OptionKey {
             | Self::MinLayerTime
             | Self::MinPrintSpeed => OptionGroup::Cooling,
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
-            Self::InfillConnectionLength
-            | Self::ThinWalls
+            Self::ThinWalls
             | Self::OverhangWalls
             | Self::SingleTopWall
             | Self::SingleFirstWall
@@ -351,7 +347,7 @@ impl OptionEditor for OptionKey {
 
     fn names(self) -> &'static [&'static str] {
         match self {
-            Self::WallSeam => &["Aligned", "Nearest", "Rear", "Random", "Front"],
+            Self::WallSeam => &["Aligned", "Nearest", "Rear", "Random"],
             _ => &[],
         }
     }
@@ -361,7 +357,7 @@ impl OptionEditor for OptionKey {
             return (*name).to_owned();
         }
         if self == Self::SingleTopWall {
-            return match o.planning.classic.unwrap_or_default().top_one_wall {
+            return match o.planning.classic.top_one_wall {
                 slicer::TopOneWall::Off => "Off",
                 slicer::TopOneWall::All => "All tops",
                 slicer::TopOneWall::Topmost => "Topmost",
@@ -377,7 +373,7 @@ impl OptionEditor for OptionKey {
             .to_owned();
         }
         if self == Self::MonotonicTop {
-            return match o.planning.surfaces.unwrap_or_default().top_pattern {
+            return match o.planning.surfaces.top_pattern {
                 slicer::TopPattern::Rectilinear => "Rectilinear",
                 slicer::TopPattern::Monotonic => "Monotonic",
                 slicer::TopPattern::MonotonicLines => "Monotonic lines",
@@ -402,7 +398,6 @@ impl OptionEditor for OptionKey {
         let value = self.get(o);
         if value < 0. {
             return match self {
-                Self::InfillConnectionLength => "Auto",
                 Self::HopBelow => "Never",
                 _ => "Flow limit",
             }
@@ -475,21 +470,6 @@ mod tests {
     }
 
     #[test]
-    fn infill_turn_editor_round_trips_studio_separate_and_explicit_limits() {
-        let mut o = PrintOptions::default();
-        let k = OptionKey::InfillConnectionLength;
-        assert_eq!(k.format(&o), "Auto");
-        assert!(k.step(&mut o, 1));
-        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Separate);
-        assert!(k.set_value(&mut o, 10.37));
-        assert_eq!(k.format(&o), "10.37 mm");
-        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Limited(10370));
-        assert!(k.set_value(&mut o, 0.));
-        assert!(k.step(&mut o, -1));
-        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Studio);
-    }
-
-    #[test]
     fn values_with_names_are_all_named() {
         let mut o = PrintOptions::default();
         for key in OptionKey::ALL.into_iter().filter(|key| !key.names().is_empty()) {
@@ -557,7 +537,12 @@ mod tests {
 
     #[test]
     fn machine_controls_round_trip_and_keep_geometry_settings() {
-        let mut o = PrintOptions::default();
+        let mut default = PrintOptions::default();
+        // The editor writes a speed where the default is a share of that of the walls.
+        let speed = |mm_s| slicer::SpeedOrPercent::Absolute(slicer::Speed::new(mm_s));
+        default.planning.machine.speed.small_loop = speed(23);
+        default.planning.machine.speed.vertical_shell = speed(36);
+        let mut o = default;
         for key in OptionKey::ALL {
             if matches!(
                 key.group(),
@@ -574,7 +559,7 @@ mod tests {
                 assert!(key.step(&mut o, 1));
                 assert!(key.get(&o) > initial);
                 assert!(key.set_value(&mut o, initial));
-                assert_eq!(o, PrintOptions::default());
+                assert_eq!(o, default, "{key:?}");
             }
         }
         assert!(!OptionKey::BuildHeight.changes_bed());
@@ -602,7 +587,7 @@ mod tests {
         while key.step(&mut o, 1) {
             names.push(key.format(&o));
         }
-        assert_eq!(names, ["Aligned", "Nearest", "Rear", "Random", "Front"]);
+        assert_eq!(names, ["Aligned", "Nearest", "Rear", "Random"]);
         assert_eq!(OptionKey::SeamsAvoidOverhangs.format(&o), "Off");
         assert!(OptionKey::SeamsAvoidOverhangs.step(&mut o, 1));
         assert!(o.planning.seam_placement_away_from_overhangs);

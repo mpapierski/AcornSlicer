@@ -17,7 +17,7 @@ pub(super) struct Lines<'a> {
     /// Deposition rounding error. Each retract/prime pair remains exactly balanced, even
     /// across many short segments.
     residual: f64,
-    max_filament_s: Option<f64>,
+    max_filament_s: f64,
     /// In whole mm/min, as last written. Studio does not look at the decimals.
     feed: Option<i64>,
     wiping: bool,
@@ -79,7 +79,7 @@ impl<'a> Lines<'a> {
         mapping: &'a FilamentMapping,
         position: Position,
     ) -> Self {
-        let max_filament_s = emit.max_flow_milli.map(|v| mapping.length_mm(f64::from(v) / 1000.));
+        let max_filament_s = mapping.length_mm(f64::from(emit.max_flow_milli) / 1000.);
         Self {
             emit,
             stream,
@@ -239,16 +239,14 @@ impl<'a> Lines<'a> {
                 write!(code.text, " E{:.6}", if rounded == 0. { 0. } else { rounded }).unwrap();
                 // Quantizing E can raise flow above the material
                 // ceiling, particularly on very short segments.
-                if let Some(max_e) = self.max_filament_s
-                    && rounded > 0.
-                {
+                if rounded > 0. {
                     let from = self.position;
                     let length = (0..3)
                         .map(|k| (to[k].abs_diff(from[k]) as f64).powi(2))
                         .sum::<f64>()
                         .sqrt()
                         / 1000.;
-                    feed = feed.min(max_e * length / rounded);
+                    feed = feed.min(self.max_filament_s * length / rounded);
                 }
             }
         }

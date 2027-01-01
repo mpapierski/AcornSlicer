@@ -1,25 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, PrintObject::discover_vertical_shells
 //! (Bambu Lab, Prusa Research and contributors). Single-material layer windows.
-use crate::{FillAreas, Regions, Strength, geometry, stages::Normalize};
+use crate::{FillAreas, Regions, Strength, VerticalShell, geometry, stages::Normalize};
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window, WindowSpec};
-
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VerticalShell {
-    #[default]
-    Disabled,
-    Partial,
-    Enabled,
-}
-impl VerticalShell {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Partial => "partial",
-            Self::Enabled => "enabled",
-        }
-    }
-}
 
 /// Both sides of the same cut. The mask is the material added to the
 /// existing shell, never the projected stencil outside the sparse region.
@@ -161,27 +144,19 @@ impl ShellBranch {
         ];
         let project = |width, outer, height| Project {
             mode,
-            opening_um: if planning.surfaces.is_some() {
-                i64::from(planning.widths.outer_um) / 10
-            } else {
-                0
-            },
+            opening_um: i64::from(planning.widths.outer_um) / 10,
             below,
             first_below,
             above,
             anchors,
             anchor_pitch: if anchors.contains(&true) {
-                planning.bead_shape.line(outer, height).pitch_um
+                crate::bead::BeadShape::Rounded.line(outer, height).pitch_um
             } else {
                 0
             },
             has_walls: strength.walls > 0,
-            pitch_um: planning.bead_shape.line(width, height).pitch_um,
-            correction: if planning.surfaces.is_some() {
-                crate::classic::PitchCorrection::new(planning.bead_shape, height)
-            } else {
-                Default::default()
-            },
+            pitch_um: crate::bead::BeadShape::Rounded.line(width, height).pitch_um,
+            correction: crate::classic::PitchCorrection::new(crate::bead::BeadShape::Rounded, height),
         };
         let w = planning.widths;
         let partition = inputs.map_first(

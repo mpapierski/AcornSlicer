@@ -94,7 +94,7 @@ pub(crate) struct Validate {
     objects: Vec<(ObjectId, Bounds)>,
     /// For several objects that are printed one after another.
     clearance: Option<clearance::Rule>,
-    support_check: Option<SupportSettings>,
+    support: SupportSettings,
 }
 
 impl Validate {
@@ -118,7 +118,7 @@ impl Validate {
         let [x, y] = plate.bed_size.map(|mm| if mm.is_finite() { um(mm) } else { 0 });
         Self {
             area,
-            support_check: planning.support_check,
+            support: SupportSettings::default(),
             park_lift_um: planning.job.lifecycle.park_lift_um,
             size: [x, y, planning.profile.build_height_um as i64],
             clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1).then(|| {
@@ -155,12 +155,8 @@ impl Stage for Validate {
         if !self.area.reach.is_empty() || self.area.reach_height_um.is_some() {
             text.push_str(" · tool reach");
         }
-        if let Some(settings) = self.support_check {
-            text.push_str(&format!(
-                " · max cantilever {:.2} mm",
-                settings.max_cantilever_um as f64 / 1000.
-            ));
-        }
+        let cantilever = f64::from(self.support.max_cantilever_um) / 1000.;
+        text.push_str(&format!(" · max cantilever {cantilever:.2} mm"));
         if let Some(clearance::Rule { clearance: c, .. }) = &self.clearance {
             let mm = |um: u32| f64::from(um) / 1000.;
             text.push_str(&format!(
@@ -197,13 +193,11 @@ impl Stage for Validate {
             });
             warnings[index].occurrences += count;
         };
-        if let Some(settings) = self.support_check {
-            if support.len() != self.objects.len() {
-                return Err("Missing object support checks".into());
-            }
-            for (&(object, _), audit) in self.objects.iter().zip(support.iter()) {
-                settings.warnings(audit, |kind, layer, n| record(object, kind, None, layer, n));
-            }
+        if support.len() != self.objects.len() {
+            return Err("Missing object support checks".into());
+        }
+        for (&(object, _), audit) in self.objects.iter().zip(support.iter()) {
+            self.support.warnings(audit, |kind, layer, n| record(object, kind, None, layer, n));
         }
         let mut warn = |object, kind, first_move| record(object, kind, first_move, None, 1);
         for &i in &landings.unsupported_moves {

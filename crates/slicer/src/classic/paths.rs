@@ -156,7 +156,7 @@ pub(crate) fn exits(
 pub(crate) struct StartLoops {
     pub gap_um: u32,
     pub resolution_um: u32,
-    pub direction: crate::LoopDirection,
+    pub direction: Option<crate::LoopDirection>,
 }
 impl Stage for StartLoops {
     type Input = (Artifact<GapPaths>, GapExits);
@@ -282,7 +282,7 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
         let stage = StartLoops {
             gap_um: 60,
             resolution_um: 0,
-            direction: crate::LoopDirection::Clockwise,
+            direction: Some(crate::LoopDirection::Clockwise),
         };
         stage.run(&(gaps, starts.clone())).unwrap().paths[0].points[0]
     };
@@ -330,7 +330,7 @@ fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
     let result = StartLoops {
         gap_um: 60,
         resolution_um: 0,
-        direction: crate::LoopDirection::Clockwise,
+        direction: Some(crate::LoopDirection::Clockwise),
     }
     .run(&inputs)
     .unwrap();

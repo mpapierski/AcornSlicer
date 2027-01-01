@@ -7,9 +7,6 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub sequence: Option<slicer::Sequence>,
-    pub routing: Option<slicer::Routing>,
-    pub bead_shape: Option<slicer::BeadShape>,
-    pub bridges: Option<bool>,
     pub vertical_shell: Option<slicer::VerticalShell>,
     pub detect_narrow_internal_solid_infill: Option<bool>,
     pub detect_floating_vertical_shell: Option<bool>,
@@ -36,9 +33,6 @@ impl JobOverrides {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
             && self.sequence.is_none()
-            && self.routing.is_none()
-            && self.bead_shape.is_none()
-            && self.bridges.is_none()
             && self.vertical_shell.is_none()
             && self.detect_narrow_internal_solid_infill.is_none()
             && self.detect_floating_vertical_shell.is_none()
@@ -302,11 +296,6 @@ impl Registry {
         let x1c = job.single_x1c(config);
         settings.slowdown = slicer::SlowdownSettings {
             enabled: m.slow_short_layers,
-            at_floor: if x1c {
-                slicer::CoolingAtFloor::Continue
-            } else {
-                slicer::CoolingAtFloor::Dwell
-            },
             min_layer_ms: m.min_layer_ms.unwrap_or(0),
             min_print_mm_s: m.min_print_mm_s,
         };
@@ -372,13 +361,7 @@ impl Registry {
                 acceleration: v.acceleration,
                 profile: machine.motion,
                 widths: p.widths,
-                plane_side: p.plane_side,
-                section_xy: p.section_xy,
-                section_z: p.section_z,
-                min_layer_um: match p.section_z {
-                    slicer::SectionZ::Direct => 0,
-                    slicer::SectionZ::Centered => tool.layer_range_um[0],
-                },
+                min_layer_um: tool.layer_range_um[0],
                 slice_closing_radius_um: p.slice_closing_radius_um,
                 vertical_shell: p.vertical_shell,
                 classic: p.classic,
@@ -396,7 +379,6 @@ impl Registry {
                     nozzle_um: tool.nozzle_um,
                     ..p.bridges
                 },
-                bead_shape: p.bead_shape,
                 elephant_foot_um: p.elephant_foot_um,
                 brim: slicer::BrimSettings {
                     // `getadhesionCoeff()`
@@ -410,10 +392,8 @@ impl Registry {
                 infill_overlap_percent: p.infill_overlap_percent,
                 wall_resolution: p.wall_resolution,
                 curves: p.curves,
-                support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
                 sequence: p.sequence,
-                routing: p.routing,
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
                 seam_gap_um,
@@ -486,7 +466,6 @@ impl Registry {
                 | AutoBrim
                 | BrimGap
                 | InfillOverlap
-                | InfillConnectionLength
                 | OptionKey::SeamGap
                 | WallSeam
                 | SeamsAvoidOverhangs
@@ -546,8 +525,6 @@ impl Registry {
             let origin = if let Some(value) = job.overrides.fields.get(&key) {
                 key.set(&mut options, *value);
                 Arc::from("Job override")
-            } else if key == InfillConnectionLength {
-                Arc::from("Slicer default")
             } else if key == ApproachLift {
                 Arc::from("X1 Carbon approach")
             } else if matches!(key, StartupPrime | ParkLift) {
@@ -594,17 +571,8 @@ impl Registry {
         if let Some(enabled) = job.overrides.vertical_shell {
             options.planning.vertical_shell = enabled;
         }
-        if let Some(enabled) = job.overrides.bridges {
-            options.planning.bridges.enabled = enabled;
-        }
-        if let Some(shape) = job.overrides.bead_shape {
-            options.planning.bead_shape = shape;
-        }
         if let Some(sequence) = job.overrides.sequence {
             options.planning.sequence = sequence;
-        }
-        if let Some(routing) = job.overrides.routing {
-            options.planning.routing = routing;
         }
         if let Some(dialect) = job.overrides.dialect {
             options.planning.job.firmware.dialect = dialect;

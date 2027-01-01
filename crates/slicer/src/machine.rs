@@ -1,9 +1,10 @@
 //! FDM planning in execution order. All dense arrays share PrintPlan's move
 //! indices. Retraction adds sparse E-only commands without renumbering moves.
 use crate::{
-    BeadShape, Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
+    Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
     Validation,
 };
+use crate::native::Strand;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 
@@ -152,7 +153,7 @@ impl Default for SpeedSettings {
         Self {
             wall_mm_s: Speed::new(45),
             inner_wall_mm_s: OwnSpeed::Shared,
-            small_loop: SpeedOrPercent::Absolute(Speed::new(23)),
+            small_loop: SpeedOrPercent::percent(50),
             small_loop_um: 0,
             first_layer_mm_s: None,
             first_fill_mm_s: None,
@@ -160,13 +161,13 @@ impl Default for SpeedSettings {
             gap_mm_s: Speed::new(80),
             skin_mm_s: Speed::new(35),
             top_mm_s: OwnSpeed::Shared,
-            vertical_shell: SpeedOrPercent::Absolute(Speed::new(28)),
+            vertical_shell: SpeedOrPercent::percent(80),
             bridge_mm_s: Speed::new(25),
             overhang_wall_mm_s: None,
             overhang_bands_mm_s: [Speed::ZERO; 4],
             travel_mm_s: Speed::new(150),
             max_flow_milli: 12_000,
-            smooth_coefficient_milli: 0,
+            smooth_coefficient_milli: 80_000,
         }
     }
 }
@@ -287,89 +288,39 @@ pub struct ExtrusionPlan {
     pub volumes: Artifact<VolumeStats>,
 }
 
+/// The moves and the material of each that deposits, in their order.
+pub(crate) type FlowGeometry = (Artifact<PrintPlan>, Artifact<Vec<Strand>>);
+
 #[derive(Hash)]
 pub(crate) struct Deposition {
-    pub external: crate::bridge::ExternalFlow,
-    pub shape: BeadShape,
     pub multiplier_bp: u32,
 }
 impl Stage for Deposition {
-    type Input = crate::fitted::FlowGeometry;
+    type Input = FlowGeometry;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        format!(
-            "{:?} bead · ×{}",
-            self.shape,
-            f64::from(self.multiplier_bp) / 10_000.
-        )
+        format!("Volumes of the paths · ×{}", f64::from(self.multiplier_bp) / 10_000.)
     }
-    fn run(&self, (plan, fits): &Self::Input) -> Result<ExtrusionPlan> {
-        let mut sections = crate::fitted::Sections::new(fits);
+    fn run(&self, (plan, strands): &Self::Input) -> Result<ExtrusionPlan> {
         if self.multiplier_bp == 0 {
             return Err("Extrusion multiplier must be positive".into());
         }
+        let multiplier = f64::from(self.multiplier_bp) / 10_000.;
+        let mut strands = strands.iter();
         let mut volumes = VolumeStats::default();
         let mut correction = 0.;
         let mut deposits = Vec::with_capacity(plan.moves.len());
         let mut demand = Vec::with_capacity(plan.moves.len());
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
-            use crate::bridge::ExternalFlow;
-            let multiplier = f64::from(self.multiplier_bp) / 10_000.;
-            let section = sections.next(m, self.shape, self.external)?;
-            let (fitted, exact) = match section {
-                crate::fitted::Section::Bead(fitted) => (fitted, None),
-                crate::fitted::Section::Exact(strand) => (None, Some(strand)),
-            };
-            let strand = match m.kind {
-                MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
-                MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. } => self.external,
-                _ => ExternalFlow::Thin(1000),
-            };
-            let area_mm2 = if m.kind == MoveKind::Travel {
-                0.
-            } else if let Some(strand) = exact {
-                strand.mm3_per_mm * multiplier
-            } else if matches!(m.kind, MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall)) {
-                // Studio Flow::mm3_per_mm uses height × centre spacing.
-                // A medial-axis taper can be narrower than the layer. The
-                // minimum nominal line width still applies to fixed tracks.
-                let pitch = self.shape.spacing_um(m.width_um, m.height_um);
-                if pitch <= 0. || m.height_um == 0 {
-                    return Err(
-                        "Variable-width extrusion requires positive spacing and height".into(),
-                    );
-                }
-                pitch * f64::from(m.height_um) / 1e6 * multiplier
+            let [area_mm2, volume_mm3] = if m.kind == MoveKind::Travel {
+                [0.; 2]
             } else {
-                let area = match strand {
-                    ExternalFlow::Round => {
-                        let diameter = fitted.map_or(m.width_um as f64 / 1000., |d| d.width);
-                        std::f64::consts::FRAC_PI_4 * diameter.powi(2)
-                    }
-                    ExternalFlow::Thin(ratio) => {
-                        let width = match m.kind {
-                            MoveKind::OverhangWall { nominal_um, .. } => i64::from(nominal_um),
-                            _ => m.width_um,
-                        };
-                        let supported = match (self.shape, fitted) {
-                            (_, None) => self.shape.area_mm2(width, m.height_um)?,
-                            (BeadShape::Rectangular, Some(d)) => d.width * d.height,
-                            (BeadShape::Rounded, Some(d)) => {
-                                let area = d.height
-                                    * (d.width - d.height * (1. - std::f64::consts::FRAC_PI_4));
-                                f64::from(area as f32)
-                            }
-                        };
-                        supported * (f64::from(ratio) / 1000.)
-                    }
-                };
-                area * multiplier
+                let strand = strands.next().ok_or("Missing extruded volume")?;
+                [strand.mm3_per_mm, strand.volume_mm3].map(|v| v * multiplier)
             };
-            let volume_mm3 =
-                exact.map_or(area_mm2 * length_mm, |strand| strand.volume_mm3 * multiplier);
             // Compensate for lost low bits when summing in execution order.
             // Reordering the same deposits should preserve the usage key.
             let total = volumes.total_mm3;
@@ -391,8 +342,8 @@ impl Stage for Deposition {
                 area_mm2,
             });
         }
-        if !sections.is_finished() {
-            return Err("Extra extrusion fit".into());
+        if strands.next().is_some() {
+            return Err("Extra extruded volume".into());
         }
         volumes.total_mm3 += correction;
         Ok(ExtrusionPlan {
@@ -500,12 +451,9 @@ impl Hash for Rate {
 }
 pub type SpeedPlan = Vec<Rate>;
 
-impl Stage for SpeedSettings {
-    type Input = Vec<FlowDemand>;
-    type Output = SpeedPlan;
-    const NAME: &'static str = "Speed";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
+impl SpeedSettings {
+    /// What a stage says about them.
+    pub(crate) fn describe(&self) -> String {
         let auto = |speed: Option<Speed>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
             "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · top {} · vertical shells {} · bridges {} · wall bands {} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
@@ -525,115 +473,6 @@ impl Stage for SpeedSettings {
             self.travel_mm_s,
             self.max_flow_mm3_s()
         )
-    }
-    fn run(&self, demand: &Self::Input) -> Result<SpeedPlan> {
-        if self.overhang_wall_mm_s.is_some() {
-            return Err("Wall slowdown requires contact indices".into());
-        }
-        self.rates(demand, &[])
-    }
-    fn bytes(p: &SpeedPlan) -> usize {
-        p.capacity() * size_of::<Rate>()
-    }
-}
-
-#[derive(Hash)]
-pub(crate) struct FeatureRates(pub SpeedSettings);
-impl Stage for FeatureRates {
-    type Input = (
-        Artifact<(Artifact<Vec<FlowDemand>>, Artifact<Vec<crate::WallChange>>)>,
-        Artifact<Vec<usize>>,
-    );
-    type Output = SpeedPlan;
-    const NAME: &'static str = SpeedSettings::NAME;
-    const VERSION: u32 = SpeedSettings::VERSION;
-    fn settings(&self) -> String {
-        self.0.settings()
-    }
-    fn run(&self, (features, links): &Self::Input) -> Result<SpeedPlan> {
-        let (demand, overhangs) = &**features;
-        let mut rates = self.0.rates(demand, overhangs)?;
-        slow_links(&mut rates, demand, links)?;
-        Ok(rates)
-    }
-    fn bytes(p: &SpeedPlan) -> usize {
-        SpeedSettings::bytes(p)
-    }
-}
-
-/// GCode::extrude_multi_path keeps the top feed on zero-flow
-/// legs. Honor both neighbouring flow caps and the travel limit.
-fn slow_links(rates: &mut SpeedPlan, demand: &[FlowDemand], links: &[usize]) -> Result<()> {
-    for &i in links {
-        let Some([a, leg, b]) = i
-            .checked_sub(1)
-            .and_then(|j| demand.get(j..))
-            .and_then(|slice| slice.first_chunk::<3>())
-        else {
-            return Err("Missing row around top link".into());
-        };
-        if a.kind != MoveKind::Line(Fill::Top)
-            || b.kind != a.kind
-            || leg.kind != MoveKind::Travel
-            || leg.area_mm2 != 0.
-        {
-            return Err("Invalid zero-flow top link".into());
-        }
-        let (before, after) = (rates[i - 1], rates[i + 1]);
-        let link = &mut rates[i];
-        link.requested_mm_s = link
-            .requested_mm_s
-            .min(before.requested_mm_s)
-            .min(after.requested_mm_s);
-        link.actual_mm_s = link
-            .actual_mm_s
-            .min(before.actual_mm_s)
-            .min(after.actual_mm_s);
-    }
-    Ok(())
-}
-
-impl SpeedSettings {
-    fn rates(&self, demand: &[FlowDemand], overhangs: &[crate::WallChange]) -> Result<SpeedPlan> {
-        let speeds = [
-            self.wall_mm_s,
-            self.first_layer_mm_s.unwrap_or(self.wall_mm_s),
-            self.first_fill_mm_s.unwrap_or(self.skin_mm_s),
-            self.infill_mm_s,
-            self.skin_mm_s,
-            self.bridge_mm_s,
-            self.overhang_wall_mm_s.unwrap_or(self.wall_mm_s),
-            self.travel_mm_s,
-        ];
-        let shell = self.vertical_shell.resolve(self.skin_mm_s);
-        if speeds.contains(&Speed::ZERO) || shell == 0. || self.max_flow_milli == 0 {
-            return Err("Speeds and maximum volumetric flow must be positive".into());
-        }
-        let max_flow = self.max_flow_mm3_s();
-        let mut walls = overhangs.iter().copied().peekable();
-        Ok(demand
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let mut requested = self.requested(d);
-                if let Some(cap) = self.overhang_wall_mm_s
-                    && let Some(wall) = walls.next_if(|w| w.index == i)
-                {
-                    requested =
-                        wall.band.request(requested, self.overhang_bands_mm_s, cap, self.bridge_mm_s);
-                }
-                let (actual_mm_s, flow_mm3_s) = if requested * d.area_mm2 > max_flow {
-                    (max_flow / d.area_mm2, max_flow)
-                } else {
-                    (requested, requested * d.area_mm2)
-                };
-                Rate {
-                    requested_mm_s: requested,
-                    actual_mm_s,
-                    flow_mm3_s,
-                }
-            })
-            .collect())
     }
 }
 
@@ -659,6 +498,11 @@ pub struct RetractionPlan {
     pub(crate) stops: Artifact<Vec<usize>>,
 }
 impl RetractionPlan {
+    pub(crate) fn bytes(&self) -> usize {
+        self.wipes.capacity() * size_of::<crate::WipeMove>()
+            + self.events.capacity() * size_of::<FilamentMove>()
+            + (self.stops.capacity() + self.skipped.capacity()) * size_of::<usize>()
+    }
     pub fn wipe_at(&self, index: usize) -> Option<&crate::WipeMove> {
         self.wipes
             .binary_search_by_key(&index, |w| w.index)
@@ -706,57 +550,6 @@ impl std::ops::Deref for RetractionPlan {
     }
 }
 
-impl Stage for RetractionSettings {
-    type Input = crate::TransferPlan;
-    type Output = RetractionPlan;
-    const NAME: &'static str = "Retraction";
-    const VERSION: u32 = 5;
-    fn settings(&self) -> String {
-        format!(
-            "{} mm at {} mm/s · back at {} mm/s · min XY {} mm{}",
-            self.distance_um as f64 / 1000.,
-            self.speed_mm_s,
-            self.deretract_speed(),
-            self.min_travel_um as f64 / 1000.,
-            if self.on_layer_change {
-                " · every layer"
-            } else {
-                ""
-            },
-        )
-    }
-    fn run(&self, plan: &crate::TransferPlan) -> Result<RetractionPlan> {
-        self.plan(plan, |_| Ok(false))
-    }
-    fn bytes(p: &RetractionPlan) -> usize {
-        p.wipes.capacity() * size_of::<crate::WipeMove>()
-            + p.events.capacity() * size_of::<FilamentMove>()
-            + (p.stops.capacity() + p.skipped.capacity()) * size_of::<usize>()
-    }
-}
-
-impl RetractionSettings {
-    pub(crate) fn plan(
-        &self,
-        plan: &crate::TransferPlan,
-        skip: impl Fn(&crate::Transfer) -> Result<bool>,
-    ) -> Result<RetractionPlan> {
-        let speeds = [self.speed_mm_s, self.deretract_speed()];
-        if self.distance_um > 0 && speeds.contains(&0) {
-            return Err("Retraction speed must be positive".into());
-        }
-        if plan.iter().any(|t| t.wipe_count != 0) {
-            return Err("Wipes require a coordinated retraction plan".into());
-        }
-        let rules = crate::transfer::Rules::from(*self);
-        let choices = plan
-            .iter()
-            .map(|t| rules.decide(&t.gap, t.is_top_link(), || skip(t)))
-            .collect::<Result<Vec<_>>>()?;
-        crate::transfer::materialize(plan, &choices, self.distance_um, speeds, 0, 0)
-    }
-}
-
 /// The greatest values of the moves that deposit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Peaks {
@@ -787,7 +580,6 @@ impl Hash for Peaks {
 pub struct Timing {
     pub motion_seconds: f64,
     pub retraction_seconds: f64,
-    pub cooling_seconds: f64,
     pub peaks: Peaks,
 }
 impl Timing {
@@ -795,19 +587,18 @@ impl Timing {
         Self {
             motion_seconds: kinematics.totals.seconds,
             retraction_seconds: retractions.seconds(),
-            cooling_seconds: kinematics.waiting_seconds(),
             peaks: Peaks::default(),
         }
     }
 
     pub fn seconds(&self) -> f64 {
-        self.motion_seconds + self.retraction_seconds + self.cooling_seconds
+        self.motion_seconds + self.retraction_seconds
     }
 }
 impl Hash for Timing {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { motion_seconds, retraction_seconds, cooling_seconds, ref peaks } = *self;
-        [motion_seconds, retraction_seconds, cooling_seconds].map(f64::to_bits).hash(h);
+        let Self { motion_seconds, retraction_seconds, ref peaks } = *self;
+        [motion_seconds, retraction_seconds].map(f64::to_bits).hash(h);
         peaks.hash(h);
     }
 }
@@ -821,7 +612,7 @@ impl Stage for EstimateTime {
     type Output = Timing;
     const NAME: &'static str = "Timing";
     fn settings(&self) -> String {
-        "XYZ · retract and prime · cooling waits".into()
+        "XYZ · retract and prime".into()
     }
     fn run(&self, input: &Self::Input) -> Result<Timing> {
         let (extrusion, kinematics) = &*input.0;

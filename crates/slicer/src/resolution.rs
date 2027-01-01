@@ -3,19 +3,12 @@
 //! tolerance before offsetting and extracting medial axes.
 use crate::classic::WallArc;
 use crate::geometry::{cross, twice_area as area};
-use crate::{Point, Ring, Wall, WallPaths, stages::path_bytes};
+use crate::{Point, Ring, Wall, WallPaths, WallResolution, stages::path_bytes};
 use pipeline::{Artifact, Result, Stage};
 
 /// Minimum length in µm for newly introduced wall subdivisions.
 /// Original facets can be shorter.
 pub(crate) const MIN_SPLIT: f64 = 100.;
-
-/// Maximum normal deviation of an original wall vertex in micrometres.
-/// Zero bypasses this stage. Only Classic arc projection can add points.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct WallResolution {
-    pub max_deviation_um: u32,
-}
 
 /// Use the same winding, containment and intersection guards on closed
 /// fill contours before opening them at their seam or scanline crossings.
@@ -880,7 +873,7 @@ mod tests {
         };
         assert!(subsequence(seams, paths));
         assert!(subsequence(paths, &points));
-        let unchanged = ClassicResolution(WallResolution::default())
+        let unchanged = ClassicResolution(WallResolution { max_deviation_um: 0 })
             .fit(&source, &Default::default())
             .unwrap();
         assert_eq!(unchanged.paths.loops[0].points, points);

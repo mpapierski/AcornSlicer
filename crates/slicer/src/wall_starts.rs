@@ -3,18 +3,8 @@
 //! (split at a vertex or projected point) and GCode.cpp:6082-6110 (clip
 //! the tail after choosing the start). Keep the source loop unmodified.
 //! A traversal references its source edges even after micron rounding.
-use crate::{Point, Seam, Segment, Wall, WallBand, WallPaths, geometry};
+use crate::{LoopDirection, Point, Seam, Segment, Wall, WallBand, WallPaths, geometry};
 use pipeline::{Artifact, Result, Stage};
-
-/// Studio's print_in_clockwise controls the final extrusion direction.
-/// Original contour winding stays available to offsets and nesting.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum LoopDirection {
-    #[default]
-    Source,
-    CounterClockwise,
-    Clockwise,
-}
 
 /// Indexed exactly like the final, possibly subdivided, WallPaths.
 #[derive(Hash)]
@@ -79,14 +69,14 @@ impl WallStart {
         edge: usize,
         entry: Point,
         gap_um: u32,
-        direction: LoopDirection,
+        direction: Option<LoopDirection>,
     ) -> Self {
         // GCode::extrude_loop normalizes winding on a copy before
         // clipping. Preserve the source indices of overhangs and widths.
         let reversed = match direction {
-            LoopDirection::Source => false,
-            LoopDirection::CounterClockwise => geometry::twice_area(ring) < 0,
-            LoopDirection::Clockwise => geometry::twice_area(ring) > 0,
+            None => false,
+            Some(LoopDirection::CounterClockwise) => geometry::twice_area(ring) < 0,
+            Some(LoopDirection::Clockwise) => geometry::twice_area(ring) > 0,
         };
         let closed = Self {
             reversed,
@@ -165,7 +155,7 @@ impl WallStarts {
         targets: &[Point],
         gap_um: u32,
     ) -> Result<Self> {
-        Self::projected(walls, limits, targets, gap_um, LoopDirection::Source)
+        Self::projected(walls, limits, targets, gap_um, None)
     }
 
     fn projected(
@@ -173,7 +163,7 @@ impl WallStarts {
         limits: &Artifact<Vec<(Segment, WallBand)>>,
         targets: &[Point],
         gap_um: u32,
-        direction: LoopDirection,
+        direction: Option<LoopDirection>,
     ) -> Result<Self> {
         if targets.len() != walls.loops.len() {
             return Err("Wall target and loop counts differ".into());
@@ -190,7 +180,7 @@ impl WallStarts {
         walls: &WallPaths,
         limits: &Artifact<Vec<(Segment, WallBand)>>,
         gap_um: u32,
-        direction: LoopDirection,
+        direction: Option<LoopDirection>,
         choose: impl Fn(usize, &[Point]) -> (usize, Point),
     ) -> Result<Self> {
         let mut loops = Vec::with_capacity(walls.loops.len());
@@ -255,7 +245,7 @@ type ClassifiedWalls = (Artifact<WallPaths>, Artifact<Vec<(Segment, WallBand)>>)
 pub(crate) struct SelectStarts {
     pub seam: Seam,
     pub gap_um: u32,
-    pub direction: LoopDirection,
+    pub direction: Option<LoopDirection>,
 }
 impl Stage for SelectStarts {
     type Input = ClassifiedWalls;
@@ -291,7 +281,7 @@ impl Stage for SelectStarts {
 #[derive(Hash)]
 pub(crate) struct AlignedStarts {
     pub gap_um: u32,
-    pub direction: LoopDirection,
+    pub direction: Option<LoopDirection>,
 }
 
 impl Stage for AlignedStarts {
@@ -391,7 +381,7 @@ mod tests {
         ));
         let starts = ContourStarts(AlignedStarts {
             gap_um: 0,
-            direction: LoopDirection::Source,
+            direction: None,
         })
         .run(&(classified, source))
         .unwrap();
@@ -459,7 +449,7 @@ mod tests {
                 &limits,
                 &[target],
                 60,
-                LoopDirection::CounterClockwise,
+                Some(LoopDirection::CounterClockwise),
             )
             .unwrap()
         };

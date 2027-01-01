@@ -219,7 +219,7 @@ impl Expansion {
         let spacing = |line| SolidPitch::new(line, opts.bead_shape, opts.layer_um);
         let outer = spacing(opts.outer);
         let inner = spacing(opts.inner);
-        let width = if opts.bead_shape == crate::BeadShape::Rounded {
+        let width = if opts.bead_shape == crate::bead::BeadShape::Rounded {
             let mm_per_unit = 1. / (1000. * SolidPitch::SCALE as f64);
             (f64::from(opts.outer.width_um as f32 / 1000.) / mm_per_unit) as i64
         } else {

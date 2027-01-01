@@ -2,15 +2,14 @@
 //! material settings. This branch deliberately bypasses Commands, Deposition
 //! and FilamentMapping so a shared error in those stages remains visible.
 //!
-//! Studio's strands have volumes of their own, which Deposition reads as well. So they are
-//! not trusted either: the cross-section has to be that of the width and height, the volume
+//! The strands have volumes of their own, which Deposition reads as well. So they are not
+//! trusted either: the cross-section has to be that of the width and height, the volume
 //! that of the cross-section along the replayed lines and arcs, and the E of the text that of
 //! the volume. How fast walls print over air follows from their overhang and the settings.
 use super::{Checks, Issue, SampleKind, Severity, body::Body};
+use crate::machine::FlowGeometry;
 use crate::native::Strand;
-use crate::{
-    BeadShape, Branch, ExtrusionSettings, Fill, Move, MoveKind, OwnSpeed, Planning, Speed,
-};
+use crate::{Branch, ExtrusionSettings, Fill, Move, MoveKind, OwnSpeed, Planning, Speed};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
 use std::ops::RangeInclusive;
@@ -107,7 +106,7 @@ struct Written {
     slack: f64,
 }
 
-/// What the settings of an object make its bridges of, for paths that bring their own volume.
+/// What the settings of an object make its bridges of.
 #[derive(Hash)]
 pub(super) struct Bridges {
     object: mesh::ObjectId,
@@ -130,7 +129,7 @@ struct Span {
 
 impl Bridges {
     fn new(planning: &Planning, branch: &Branch) -> Self {
-        let own = branch.overrides.planning(*planning, true);
+        let own = branch.overrides.planning(*planning);
         Self {
             object: branch.id,
             nozzle_um: own.bridges.nozzle_um,
@@ -194,22 +193,17 @@ impl Bridges {
 
 #[derive(Hash)]
 pub(super) struct Audit {
-    shape: BeadShape,
-    external: crate::bridge::ExternalFlow,
-    /// Of each object that has exact paths.
+    /// Of each object.
     bridges: Vec<Bridges>,
     material: ExtrusionSettings,
-    axes: [u32; 3],
     e_velocity: Option<u32>,
     coordinated_wipe: bool,
     max_flow_milli: u32,
-    wall_limits: Option<WallLimits>,
+    wall_limits: WallLimits,
 }
 
 impl Audit {
-    /// With `native`, the strands are Studio's.
-    pub(super) fn new(p: &Planning, native: bool, branches: &[Branch]) -> Self {
-        let exact = branches.iter().filter(|branch| branch.is_native());
+    pub(super) fn new(p: &Planning, branches: &[Branch]) -> Self {
         let v = p.machine.speed;
         let slowdown = v.overhang_wall_mm_s.map(|unsupported| Slowdown {
             outer: v.wall_mm_s,
@@ -217,17 +211,13 @@ impl Audit {
             bands: v.overhang_bands_mm_s,
             unsupported,
         });
-        let limits = native || slowdown.is_some();
         Self {
-            bridges: exact.map(|branch| Bridges::new(p, branch)).collect(),
-            shape: p.bead_shape,
+            bridges: branches.iter().map(|branch| Bridges::new(p, branch)).collect(),
             coordinated_wipe: p.coordinated_wipe(),
-            external: p.bridges.external_flow(),
             material: p.machine.extrusion,
-            axes: p.profile.axes.velocity_mm_s,
             e_velocity: p.profile.controller.map(|c| c.e_velocity_mm_s),
-            max_flow_milli: p.machine.speed.max_flow_milli,
-            wall_limits: limits.then_some(WallLimits { bridge: v.bridge_mm_s, slowdown }),
+            max_flow_milli: v.max_flow_milli,
+            wall_limits: WallLimits { bridge: v.bridge_mm_s, slowdown },
         }
     }
 }
@@ -239,51 +229,39 @@ const WRONG_E: &str = "Cumulative E differs from geometric bead volume";
 const FLOW: &str = "Replayed move exceeds the volumetric flow limit";
 
 impl Stage for Audit {
-    type Input = (
-        Artifact<(Artifact<crate::fitted::FlowGeometry>, Artifact<Body>)>,
-        Artifact<Vec<crate::WallChange>>,
-    );
+    type Input = (Artifact<FlowGeometry>, Artifact<Body>);
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
 
     fn settings(&self) -> String {
-        format!(
-            "{:?} bead · XYZ velocity · {:.2} mm³/s · cumulative E",
-            self.shape,
-            f64::from(self.max_flow_milli) / 1000.
-        )
+        let flow = f64::from(self.max_flow_milli) / 1000.;
+        format!("Width, height and volume of each path · {flow:.2} mm³/s · E of each line")
     }
 
-    fn run(&self, (model, overhangs): &Self::Input) -> Result<FlowAudit> {
-        let (geometry, listing) = &**model;
-        let (paths, fits) = &**geometry;
-        let mut sections = crate::fitted::Sections::new(fits);
+    fn run(&self, (geometry, listing): &Self::Input) -> Result<FlowAudit> {
+        let (paths, strands) = &**geometry;
+        let mut strands = strands.iter();
         let mut audit = FlowAudit::default();
         if listing.blocked() || paths.moves.is_empty() {
             return Ok(audit);
         }
-        let exact_paths = matches!(**fits, Some(crate::fitted::Fits::Exact(_)));
         let mut errors = Checks::default();
         let filament_area = PI * (f64::from(self.material.filament_diameter_nm) / 2e6).powi(2);
         let multiplier = self.material.multiplier();
         let max_flow = f64::from(self.max_flow_milli) / 1000.;
-        let mut discrepancy = 0_f64;
         // Find spatial instructions directly from parsed axis words. Do not
         // trust a move-to-line map or the command builder's E-only indices.
-        let mut spatial = listing.actions().filter(|a| match a.sample.kind {
-            SampleKind::Spatial | SampleKind::Faint => true,
-            // Studio has lines that are too short for their decimals.
-            SampleKind::Still => !exact_paths,
-            _ => false,
-        });
+        // Studio has lines that are too short for their decimals, which do not count.
+        let moves = |kind| matches!(kind, SampleKind::Spatial | SampleKind::Faint);
+        let mut spatial = listing.actions().filter(|a| moves(a.sample.kind));
         let mut written = Written::default();
         let mut last = 0;
-        let mut walls = overhangs.iter().copied().peekable();
-        for (i, (from, m)) in paths.segments().enumerate() {
-            let (fitted, exact) = match sections.next(m, self.shape, self.external)? {
-                crate::fitted::Section::Bead(fitted) => (fitted, None),
-                crate::fitted::Section::Exact(strand) => (None, Some(strand)),
+        for (from, m) in paths.segments() {
+            // None for a travel.
+            let strand = match m.kind {
+                MoveKind::Travel => None,
+                _ => Some(strands.next().ok_or("Missing extruded volume")?),
             };
             let Some(action) = spatial.next() else {
                 errors.note(last, Severity::Error, "Geometric path missing from replay");
@@ -313,32 +291,13 @@ impl Stage for Audit {
             }
             let distance = delta[0].hypot(delta[1]).hypot(delta[2]);
             let speed = feed as f64 / 60_000.;
-            if let Some(wall) = walls.next_if(|w| w.index == i) {
-                audit.overhang_walls += 1;
-                let limits = self.wall_limits.as_ref();
-                let limit = match (m.kind, limits.and_then(|v| Some((v.bridge, v.slowdown.as_ref()?)))) {
-                    (MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. }, Some((bridge, v)))
-                        if m.layer.0 > 0 =>
-                    {
-                        // The flow of a wall without a speed of its own is checked below.
-                        let normal = match depth {
-                            0 => v.outer.mm_s(),
-                            _ => Some(v.inner.or(v.outer)).filter(|&v| v > 0.).unwrap_or(f64::INFINITY),
-                        };
-                        wall.band.request(normal, v.bands, v.unsupported, bridge)
-                    }
-                    _ => 0.,
-                };
-                if speed > limit + 1e-8 {
-                    errors.note(line, Severity::Error, OVERHANG_FEED);
-                }
-            }
-            let own = self.bridges.iter().find(|bridges| exact.is_some() && bridges.object == m.object);
-            if let (Some(strand), Some(limits)) = (exact.filter(Strand::is_overhang), &self.wall_limits) {
+            let own = self.bridges.iter().find(|bridges| bridges.object == m.object);
+            if let Some(strand) = strand.filter(|strand| strand.is_overhang()) {
                 audit.overhang_walls += 1;
                 let on_bed = own.and_then(|bridges| bridges.speed_on_bed(m, strand.role));
                 // The flow of the others is checked below.
-                if on_bed.or(limits.of(&strand)).is_some_and(|limit| speed > limit + FEED_STEP) {
+                let limit = on_bed.or(self.wall_limits.of(strand));
+                if limit.is_some_and(|limit| speed > limit + FEED_STEP) {
                     errors.note(line, Severity::Error, OVERHANG_FEED);
                 }
             }
@@ -346,111 +305,35 @@ impl Stage for Audit {
                 errors.note(line, Severity::Error, "Nonpositive path length or feed");
                 continue;
             }
-            // Studio leaves the limits of the axes to the printer too.
-            if !exact_paths
-                && delta.iter().zip(self.axes).any(|(d, cap)| speed * d.abs() / distance > f64::from(cap) + 1e-8)
-            {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Replayed move exceeds an axis velocity limit",
-                );
-            }
-            if m.kind == MoveKind::Travel {
+            let Some(strand) = strand else {
                 // Check travel independently verifies the exact wipe range,
-                // retraction budget, ordering and recovery.
-                if e_nm < 0 && self.coordinated_wipe && delta[2] == 0. {
-                    // Studio leaves it to the printer to slow down for the filament.
-                    let limit = self.e_velocity.filter(|_| !exact_paths);
-                    if limit.is_some_and(|cap| {
-                        speed * e_nm.unsigned_abs() as f64 / 1e6 / distance > f64::from(cap) + 1e-8
-                    }) {
-                        errors.note(line, Severity::Error, "Wipe exceeds extruder velocity");
-                    }
-                } else if e_nm != 0 {
+                // retraction budget, ordering and recovery. Studio leaves it to the printer to
+                // slow down for its axes and for the filament.
+                let wipes = e_nm < 0 && self.coordinated_wipe && delta[2] == 0.;
+                if e_nm != 0 && !wipes {
                     errors.note(line, Severity::Error, "Unexpected E during travel");
                 }
                 continue;
-            }
+            };
             audit.deposits += 1;
             // Whether so little filament is right follows from the volume.
-            let faint = exact.is_some() && matches!(sample.kind, SampleKind::Faint);
+            let faint = matches!(sample.kind, SampleKind::Faint);
             if e_nm <= 0 && !faint {
                 errors.note(line, Severity::Error, "Geometric deposit has no positive E");
             }
-            let w = match (m.kind, self.external) {
-                (
-                    MoveKind::OverhangWall { nominal_um, .. },
-                    crate::bridge::ExternalFlow::Thin(_),
-                ) => f64::from(nominal_um),
-                _ => m.width_um as f64,
-            } / 1000.;
-            let h = f64::from(m.height_um) / 1000.;
-            let (w, h) = fitted.map_or((w, h), |d| (d.width, d.height));
-            let bridge = own.zip(exact).and_then(|(own, strand)| own.span(m, strand.role));
-            // Widths of exact paths are rounded to a micrometre.
+            let (w, h) = (m.width_um as f64 / 1000., f64::from(m.height_um) / 1000.);
+            let bridge = own.and_then(|own| own.span(m, strand.role));
+            // Widths and heights of paths are rounded to a micrometre.
             if bridge.as_ref().is_some_and(|Span { widths, .. }| {
                 w < widths.start() - 1e-3 || w > widths.end() + 1e-3
             }) {
                 errors.note(line, Severity::Error, "Bridge is not as wide as its settings say");
             }
-            let supported = match self.shape {
-                BeadShape::Rectangular => w * h,
-                BeadShape::Rounded => {
-                    let area = (w - h) * h + PI * (h / 2.).powi(2);
-                    if fitted.is_some() {
-                        f64::from(area as f32)
-                    } else {
-                        area
-                    }
-                }
-            };
-            use crate::bridge::ExternalFlow;
-            let area = match (m.kind, self.external) {
-                _ if let Some(Span { height, .. }) = bridge => {
-                    let height = height.unwrap_or(w);
-                    (w - height) * height + PI * (height / 2.).powi(2)
-                }
-                (MoveKind::Line(Fill::InternalBridge), _)
-                | (
-                    MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
-                    ExternalFlow::Round,
-                ) => {
-                    let radius = w / 2.;
-                    PI * radius.powi(2)
-                }
-                (
-                    MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
-                    ExternalFlow::Thin(flow),
-                ) => supported * f64::from(flow) / 1000.,
-                _ => supported,
-            };
-            // Widths and heights of exact paths are rounded to a micrometre.
-            if exact.is_some_and(|strand| (strand.mm3_per_mm - area).abs() > 1e-3 * w.max(h)) {
+            let height = bridge.map_or(h, |Span { height, .. }| height.unwrap_or(w));
+            let area = (w - height) * height + PI * (height / 2.).powi(2);
+            if (strand.mm3_per_mm - area).abs() > 1e-3 * w.max(h) {
                 errors.note(line, Severity::Error, "Material differs from the width and height of its path");
             }
-            let Some(strand) = exact else {
-                let flow = area * multiplier * speed;
-                let encoded = e_nm as f64 / 1e6 * filament_area * speed / distance;
-                if self.e_velocity.is_some_and(|cap| encoded / filament_area > f64::from(cap) + 1e-8) {
-                    errors.note(line, Severity::Error, E_VELOCITY);
-                }
-                // Each deposited E is rounded with a carried residual. Even
-                // after thousands of moves the total must stay within half a
-                // nanometre, allowing for floating-point evaluation order.
-                discrepancy += e_nm as f64 / 1e6 - area * distance * multiplier / filament_area;
-                audit.max_error_pm = audit.max_error_pm.max((discrepancy.abs() * 1e9).round() as u64);
-                if discrepancy.abs() > 0.5001e-6 {
-                    errors.note(line, Severity::Error, WRONG_E);
-                }
-                audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
-                audit.peak_encoded_flow_micros =
-                    audit.peak_encoded_flow_micros.max((encoded * 1e6).round() as u64);
-                if flow > max_flow + 1e-8 || encoded > max_flow + 1e-8 {
-                    errors.note(line, Severity::Error, FLOW);
-                }
-                continue;
-            };
             let (length, rounded) = match action.along_nm {
                 Some(nm) => (nm as f64 / 1e6, ARC_ROUNDING),
                 None => (distance, LINE_ROUNDING),
@@ -492,12 +375,8 @@ impl Stage for Audit {
                 errors.note(line, Severity::Error, FLOW);
             }
         }
-        if !sections.is_finished() {
-            errors.note(
-                last,
-                Severity::Error,
-                "Geometric extrusion fits exceed replayed paths",
-            );
+        if strands.next().is_some() {
+            errors.note(last, Severity::Error, "Extruded volumes exceed replayed paths");
         }
         if let Some(extra) = spatial.next() {
             errors.note(

@@ -8,7 +8,7 @@ use super::{leaning, plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
     Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report,
-    Routing, Sequence, SettingInputs, Slicer, Switch, VerticalShell,
+    Sequence, SettingInputs, Slicer, Switch, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -59,14 +59,6 @@ fn options() -> PrintOptions {
 }
 
 fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
-    let report = slice_with_any(engine, plate, o);
-    let native = o.planning.routing == Routing::Studio;
-    assert!(report.plan.branches.iter().all(|branch| branch.is_native() == native));
-    report
-}
-
-/// With Studio's algorithms, or with our older ones if the settings need them.
-fn slice_with_any(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let mut plate = plate.clone();
     plate.bed_size = o.bed_size;
     let plan = engine.plan_with(&plate, o.slice, o.strength, &Default::default(), o.planning);
@@ -186,24 +178,17 @@ fn joint() -> Plate {
     plate_with("joint", include_bytes!("joint.stl"))
 }
 
-/// The same with our own path order, and so without Studio's algorithms.
-fn shorter() -> PrintOptions {
-    let mut o = options();
-    o.planning.routing = Routing::Shorter;
-    o
-}
-
 #[test]
 fn threads_do_not_change_any_stage() {
-    for (plate, options) in [(part(), options()), (part(), shorter()), (joint(), shorter())] {
+    for (name, plate) in [("shelf", part()), ("joint", joint())] {
         let with = |threads| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| slice(&Slicer::default(), &plate, &options))
+            pool.install(|| slice(&Slicer::default(), &plate, &options()))
         };
         let one = with(1);
         assert!(one.run.events.len() > 100);
         for threads in [3, 8] {
-            assert_same(&one, &with(threads), &format!("{:?}, {threads} threads", options.planning.routing));
+            assert_same(&one, &with(threads), &format!("{name}, {threads} threads"));
         }
     }
 }
@@ -270,50 +255,24 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
 /// The listing has the limit of the flow in its key, also if nothing on the way there is as fast.
 #[test]
 fn a_listing_names_the_limit_of_the_flow() {
-    for mut start in [options(), shorter()] {
-        OptionKey::MaxFlow.set(&mut start, 200.);
-        let edits = [(OptionKey::MaxFlow, 2.)];
-        edit_numbers(&|engine, o| slice(engine, &part(), o), &start, &edits, |first, warm, key| {
-            assert_eq!(first.gcode.as_str(), warm.gcode.as_str());
-            assert_eq!(undeclared(first, warm, key), BTreeSet::new());
-        });
-    }
-}
-
-/// Our own algorithms can also make a file for the X1 Carbon.
-#[test]
-fn edits_of_the_shorter_path_order_equal_a_cold_slice() {
-    let plate = part();
-    let edits = [
-        (OptionKey::WallSpeed, 0.75),
-        (OptionKey::Infill, 2.),
-        (OptionKey::TopLayers, 1.4),
-        (OptionKey::OuterWidth, 1.1),
-        (OptionKey::OuterAccel, 0.8),
-        (OptionKey::MaxFlow, 0.6),
-        (OptionKey::MinLayerTime, 2.),
-        (OptionKey::RetractDistance, 1.25),
-        (OptionKey::HopHeight, 1.5),
-        (OptionKey::SeamGap, 1.5),
-    ];
-    edit_numbers(&|engine, o| slice(engine, &plate, o), &shorter(), &edits, |first, warm, key| {
-        assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
+    let mut start = options();
+    OptionKey::MaxFlow.set(&mut start, 200.);
+    let edits = [(OptionKey::MaxFlow, 2.)];
+    edit_numbers(&|engine, o| slice(engine, &part(), o), &start, &edits, |first, warm, key| {
+        assert_eq!(first.gcode.as_str(), warm.gcode.as_str());
+        assert_eq!(undeclared(first, warm, key), BTreeSet::new());
     });
 }
 
 type Turn = (&'static str, fn(&mut PrintOptions));
 
 /// Settings without an `OptionKey`, or with one that is no number.
-const TURNS: [Turn; 5] = [
+const TURNS: [Turn; 12] = [
     ("Narrow solid infill", |o| o.planning.detect_narrow_internal_solid_infill = false),
     ("Retraction on layer change", |o| o.planning.machine.retraction.on_layer_change = false),
-    ("Thin walls", |o| o.planning.classic.as_mut().unwrap().detect_thin_wall = true),
+    ("Thin walls", |o| o.planning.classic.detect_thin_wall = true),
     ("Reduce infill retraction", |o| o.planning.reduce_infill_retraction = false),
     ("Loop direction", |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
-];
-
-/// Those that only Studio's order knows, or uses in another way.
-const STUDIO_TURNS: [Turn; 8] = [
     ("Smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
     // Without any the stages do not get the speeds, which are in the key as well.
     ("Less smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 80_000),
@@ -325,7 +284,6 @@ const STUDIO_TURNS: [Turn; 8] = [
     }),
     ("Top shell", |o| o.planning.top_shell_thickness_um = 1400),
     ("Bottom shell", |o| o.planning.bottom_shell_thickness_um = 1000),
-    ("Path order", |o| o.planning.routing = Routing::Shorter),
 ];
 
 fn turn_switches(slice: Slice, start: &PrintOptions, switches: &[Turn]) {
@@ -344,8 +302,6 @@ fn switches_run_what_reads_them_and_turning_them_back_runs_nothing() {
     let plate = joint();
     let slice = |engine: &Slicer, o: &PrintOptions| slice(engine, &plate, o);
     turn_switches(&slice, &options(), &TURNS);
-    turn_switches(&slice, &options(), &STUDIO_TURNS);
-    turn_switches(&slice, &shorter(), &TURNS);
 }
 
 /// The listing that the printer runs, with the procedures around the layers and the checks of
@@ -383,7 +339,6 @@ fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
         assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
     });
     turn_switches(&slice, &start, &TURNS);
-    turn_switches(&slice, &start, &STUDIO_TURNS);
     // Other procedures leave the paths alone, and their speeds.
     let engine = Slicer::default();
     let first = slice(&engine, &start);
@@ -412,9 +367,7 @@ fn edit_every_setting_of(start: PrintOptions) {
 fn edit_every_setting_with(start: PrintOptions, plate: &Plate) {
     let engine = Slicer::default();
     let first = slice(&engine, plate, &start);
-    // Studio's algorithms have one choice for this.
-    let fixed = OptionKey::InfillConnectionLength;
-    for key in OptionKey::ALL.into_iter().filter(|&key| key != fixed) {
+    for key in OptionKey::ALL {
         let mut edited = start;
         let value = key.get(&edited);
         // Bridges have to be made of something.
@@ -468,46 +421,6 @@ fn an_edit_of_walls_that_ignore_overhangs_equals_a_cold_slice() {
 #[test]
 fn an_edit_of_the_finest_slices_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]);
-}
-
-/// There the setting adds and removes stages, so what follows them has to name it as well.
-#[test]
-fn our_older_algorithms_name_the_detection_of_overhangs() {
-    let key = OptionKey::OverhangWalls;
-    let starts: [fn(&mut PrintOptions); 4] = [
-        |o| o.planning.seam = slicer::Seam::Front,
-        // With aligned seams.
-        |o| o.planning.routing = slicer::Routing::Shorter,
-        |o| {
-            o.planning.seam = slicer::Seam::Front;
-            OptionKey::WallResolution.set(o, 0.);
-        },
-        |o| {
-            o.planning.seam = slicer::Seam::Front;
-            OptionKey::OverhangWallSpeed.set(o, 0.);
-        },
-    ];
-    for (i, edit) in starts.into_iter().enumerate() {
-        let (engine, plate) = (Slicer::default(), leaning());
-        let [detecting, ignoring] = [1., 0.].map(|value| {
-            let mut o = options();
-            edit(&mut o);
-            key.set(&mut o, value);
-            o
-        });
-        let first = slice_with_any(&engine, &plate, &detecting);
-        assert!(!first.plan.branches.iter().any(slicer::Branch::is_native));
-        let off = slice_with_any(&engine, &plate, &ignoring);
-        assert!(first.gcode.as_str() != off.gcode.as_str(), "start {i}: the listing is the same");
-        assert_same(&off, &slice_with_any(&Slicer::default(), &plate, &ignoring), "off");
-        assert_eq!(undeclared(&first, &off, key), BTreeSet::new(), "start {i}, off");
-
-        let engine = Slicer::default();
-        slice_with_any(&engine, &plate, &ignoring);
-        let on = slice_with_any(&engine, &plate, &detecting);
-        assert_same(&on, &first, "on");
-        assert_eq!(undeclared(&off, &on, key), BTreeSet::new(), "start {i}, on");
-    }
 }
 
 /// Studio has nothing finer than 1 µm.
@@ -663,23 +576,16 @@ fn an_edit_of_a_print_of_one_layer_equals_a_cold_slice() {
         ("standard", options()),
         ("no walls", with(options(), OptionKey::Walls, 0.)),
         ("no retraction", with(options(), OptionKey::RetractDistance, 0.)),
-        ("no walls, our path order", with(shorter(), OptionKey::Walls, 0.)),
     ];
     for (from, start) in starts {
-        let native = start.planning.routing == Routing::Studio;
         let check = |edited: PrintOptions, edit: Named, name: String| {
             let what = format!("{from}: {name}");
             // Another edit can give a stage the same key.
             let engine = Slicer::default();
-            let [first, warm] = [start, edited].map(|o| slice_with_any(&engine, &plate, &o));
-            assert!([&first, &warm].iter().all(|r| r.plan.studio.is_some() == native), "{what}");
-            assert_same(&warm, &slice_with_any(&Slicer::default(), &plate, &edited), &what);
-            for mut stages in [needless(&first, &warm, edit), undeclared(&first, &warm, edit)] {
-                // Not all stages of our older algorithms name their switches.
-                let ours = ["Check flow", "Check moves", "Check travel", "G-code", "Validation"];
-                stages.retain(|stage| native || ours.contains(stage));
-                assert_eq!(stages, BTreeSet::new(), "{what}");
-            }
+            let [first, warm] = [start, edited].map(|o| slice(&engine, &plate, &o));
+            assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &what);
+            assert_eq!(needless(&first, &warm, edit), BTreeSet::new(), "{what}");
+            assert_eq!(undeclared(&first, &warm, edit), BTreeSet::new(), "{what}");
         };
         for (switch, edit) in SWITCHES {
             let mut edited = start;

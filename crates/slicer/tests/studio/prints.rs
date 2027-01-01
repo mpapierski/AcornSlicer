@@ -1,53 +1,44 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Prints with Bambu Studio's algorithms, for tests inside and outside of the crate.
-use mesh::{Plate, PlaneSide, SliceSettings};
+use mesh::{Plate, SliceSettings};
 use slicer::procedures::{FirmwarePolicy, Procedure, Procedures};
-use slicer::{
-    ClassicSettings, Density, InfillConnections, OwnSpeed, Plan, Planning, Routing, Seam, Slicer,
-    Speed, Strength, VerticalShell,
-};
+use slicer::{Density, OwnSpeed, Plan, Planning, Slicer, Speed, Strength};
 
+/// With as little as there can be besides the paths of the object: no brims, closed loops, and the
+/// same few kinds of lines everywhere.
 pub fn planning() -> Planning {
-    let mut p = Planning {
-        slice_closing_radius_um: 49,
-        section_xy: slicer::SectionXY::Centered,
-        bead_shape: slicer::BeadShape::Rounded,
-        classic: Some(ClassicSettings::default()),
-        surfaces: Some(Default::default()),
-        vertical_shell: VerticalShell::Enabled,
-        detect_floating_vertical_shell: true,
-        seam: Seam::Aligned,
-        seam_placement_away_from_overhangs: false,
-        routing: Routing::Studio,
-        ..Planning::default()
-    };
+    let mut p = profile();
+    p.detect_narrow_internal_solid_infill = false;
+    p.infill_overlap_percent = 0;
+    p.seam_gap_um = 0;
+    p.raft_gap_nm = 0;
+    p.brim.auto = false;
+    p.brim.support_mm_s = Speed::ZERO;
+    p.classic.top_one_wall = slicer::TopOneWall::Off;
+    p.surfaces.minimum_sparse_area_milli_mm2 = 0;
+    p.surfaces.monotonic_sub_top = false;
+    p.machine.speed.small_loop = slicer::SpeedOrPercent::Absolute(Speed::new(23));
+    p.machine.speed.vertical_shell = slicer::SpeedOrPercent::Absolute(Speed::new(28));
+    p.machine.speed.smooth_coefficient_milli = 0;
+    p
+}
+
+/// What the profiles of Bambu Lab have in common.
+fn profile() -> Planning {
+    let mut p = Planning { curves: slicer::Curves::Arcs, ..Planning::default() };
     p.wall_resolution.max_deviation_um = 12;
-    p.bridges.enabled = true;
-    p.bridges.thick_external = false;
     p
 }
 
 pub fn strength(density: u8) -> Strength {
-    Strength {
-        density: Density::new(density).unwrap(),
-        infill_connections: InfillConnections::Studio,
-        ..Strength::default()
-    }
+    Strength { density: Density::new(density).unwrap(), ..Strength::default() }
 }
 
 /// The settings of the X1 Carbon's 0.20 mm Standard profile with Bambu PLA Basic.
 pub fn x1_carbon() -> Planning {
-    let mut p = planning();
-    p.plane_side = PlaneSide::Below;
-    p.section_z = slicer::SectionZ::Centered;
-    p.classic = Some(ClassicSettings { top_one_wall: slicer::TopOneWall::All, ..Default::default() });
-    p.surfaces = Some(slicer::SurfaceSettings {
-        minimum_sparse_area_milli_mm2: 15_000,
-        top_pattern: slicer::TopPattern::MonotonicLines,
-        monotonic_bottom: true,
-        monotonic_sub_top: true,
-    });
-    p.detect_narrow_internal_solid_infill = true;
+    let mut p = profile();
+    p.surfaces.top_pattern = slicer::TopPattern::MonotonicLines;
+    p.surfaces.monotonic_bottom = true;
     p.top_shell_thickness_um = 1000;
     p.reduce_infill_retraction = true;
     p.widths = slicer::LineWidths {
@@ -61,15 +52,9 @@ pub fn x1_carbon() -> Planning {
         sparse_um: 450,
         inner_unset: false,
     };
-    p.infill_overlap_percent = 15;
-    p.brim = slicer::BrimSettings {
-        auto: true,
-        gap_um: 100,
-        adhesion_permille: 1000,
-        support_mm_s: Speed::new(150),
-    };
+    p.brim.gap_um = 100;
+    p.brim.support_mm_s = Speed::new(150);
     p.elephant_foot_um = 150;
-    p.seam_gap_um = 60;
     p.hop.height_um = 400;
     p.hop.strategy = slicer::HopStrategy::Auto;
     p.hop.below_um = Some(249_000);
@@ -114,7 +99,6 @@ pub fn x1_carbon() -> Planning {
     };
     p.job.slowdown = slicer::SlowdownSettings {
         enabled: true,
-        at_floor: slicer::CoolingAtFloor::Continue,
         min_layer_ms: 4000,
         min_print_mm_s: Some(Speed::new(20)),
     };

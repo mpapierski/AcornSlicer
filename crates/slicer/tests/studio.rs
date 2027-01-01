@@ -2,8 +2,8 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintArea, PrintOptions,
-    Report, Routing, Sequence, Slicer, SparsePattern, Speed, Strength, WarningKind,
+    Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintArea,
+    Report, Sequence, Slicer, SparsePattern, Speed, Strength, WarningKind,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -59,25 +59,50 @@ fn slice(engine: &Slicer, plate: &Plate, planning: Planning, density: u8) -> Rep
 }
 
 #[test]
-fn a_plan_uses_studio_for_every_object_or_for_none() {
+fn a_plan_runs_all_stages_that_an_object_names() {
     let engine = Slicer::default();
     let mut plate = Plate::default();
     plate.add("block", Mesh::cuboid([0.; 3], [12., 9., 3.])).unwrap();
     let r = slice(&engine, &plate, planning(), 15);
     let b = &r.plan.branches[0];
-    assert!(b.is_native());
-    assert!(r.plan.studio.is_some());
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    assert!(!b.studio_stages.is_empty());
     for stage in &b.studio_stages {
         assert!(r.run.stats(stage).logical > 0, "{}", stage.name);
     }
     let print = r.run.output(&r.plan.print).unwrap();
     assert!(print.moves.iter().any(|m| m.kind != MoveKind::Travel));
+}
 
-    let other = slice(&engine, &plate, Planning { routing: Routing::Shorter, ..planning() }, 15);
-    assert!(!other.plan.branches[0].is_native());
-    assert!(other.plan.studio.is_none());
-    assert!(other.plan.branches[0].studio_stages.is_empty());
+/// Without anything to print there is no listing, for any printer.
+#[test]
+fn a_plate_without_visible_objects_has_an_empty_listing() {
+    let engine = Slicer::default();
+    let mut hidden = plate_with_several();
+    let ids: Vec<_> = hidden.objects().iter().map(|object| object.id).collect();
+    ids.iter().for_each(|&id| hidden.get_mut(id).unwrap().visible = false);
+    for plate in [&Plate::new([256.; 2]), &hidden] {
+        for sequence in [Sequence::ByLayer, Sequence::ByObject] {
+            let planning = Planning { sequence, ..x1_carbon() };
+            let plain = plan_for_x1_carbon(&engine, plate, standard(), 0.2, planning);
+            let composed = plan_with_templates(&engine, plate, standard(), true, |p| p.sequence = sequence);
+            for plan in [plain, composed] {
+                let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+                assert_eq!((r.gcode.as_str(), r.layers.len()), ("", 0));
+                assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+                assert_eq!(r.machine.validation.warnings.len(), 0);
+                assert_eq!(r.checks().unwrap().errors(), 0, "{:?}", r.checks().unwrap().issues);
+            }
+        }
+    }
+
+    // One that prints is as if the others were not there.
+    let shown = ids[1];
+    hidden.get_mut(shown).unwrap().visible = true;
+    let mut alone = hidden.clone();
+    ids.iter().filter(|&&id| id != shown).for_each(|&id| drop(alone.remove(id)));
+    let listing = |plate| slice(&engine, plate, x1_carbon(), 15).gcode.fingerprint();
+    assert_eq!(listing(&hidden), listing(&alone));
 }
 
 /// Blocks from one corner to another, as one part.
@@ -98,7 +123,6 @@ fn paths(plate: &Plate, strength: Strength, planning: Planning) -> Vec<MoveKind>
     let engine = Slicer::default();
     let plan = plan_for_x1_carbon(&engine, plate, strength, 0.2, planning).with_replay();
     let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert!(r.plan.branches[0].is_native());
     assert_eq!(r.checks().unwrap().errors(), 0);
     let print = r.run.output(&r.plan.print).unwrap();
     let mut kinds: Vec<_> = print.moves.iter().map(|m| m.kind).collect();
@@ -155,7 +179,7 @@ fn walls_can_ignore_what_they_hang_over() {
     let plate = blocks(&[[[0.; 3], [12., 9., 2.]], [[0., 0., 2.], [13., 9., 4.]]]);
     let hanging = |detect_overhang_wall| {
         let mut planning = x1_carbon();
-        planning.classic.as_mut().unwrap().detect_overhang_wall = detect_overhang_wall;
+        planning.classic.detect_overhang_wall = detect_overhang_wall;
         let kinds = paths(&plate, standard(), planning);
         kinds.into_iter().filter(|kind| matches!(kind, MoveKind::OverhangWall { .. })).count()
     };
@@ -278,11 +302,6 @@ fn an_object_can_have_bridges_of_its_own() {
     for stage in &after.plan.branches[0].studio_stages {
         assert_eq!(after.run.stats(stage).computed, 0, "{}", stage.name);
     }
-
-    // The older algorithms have one kind of bridges for all objects.
-    let shorter = Planning { routing: Routing::Shorter, ..base };
-    let listing = |own| slice(shorter, own).gcode.fingerprint();
-    assert_eq!(listing(Overrides::default()), listing(own));
 }
 
 /// A thread is as thick as the nozzle is wide, so it can touch the bed from the second layer.
@@ -443,7 +462,7 @@ fn islands_of_a_thin_first_layer_need_a_second_layer_for_a_brim() {
     let mut plate = Plate::new([256.; 2]);
     plate.add("tube and strip", mesh).unwrap();
     let mut p = x1_carbon();
-    p.classic.as_mut().unwrap().detect_thin_wall = true;
+    p.classic.detect_thin_wall = true;
     p.elephant_foot_um = 0;
     // The strip is at 142.775 mm.
     assert_eq!(brim(&plate, p), Some([[103_762, 112_987], [131_788, 141_013]]));
@@ -557,9 +576,8 @@ fn a_layer_can_begin_with_a_procedure_before_its_first_move() {
 fn a_listing_sets_only_the_fans_of_the_printer() {
     let engine = Slicer::default();
     let plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
-    let listing = |routing, auxiliary: bool, exhaust_percent| {
+    let listing = |auxiliary: bool, exhaust_percent| {
         let plan = plan_with_templates(&engine, &plate, standard(), false, |planning| {
-            planning.routing = routing;
             planning.job.firmware.exhaust_percent = exhaust_percent;
             planning.job.firmware.auxiliary_fan_p2 = auxiliary;
             planning.job.auxiliary_fan = planning.job.auxiliary_fan.filter(|_| auxiliary);
@@ -570,98 +588,44 @@ fn a_listing_sets_only_the_fans_of_the_printer() {
         assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
         r.gcode.as_str().to_owned()
     };
-    for routing in [slicer::Routing::Studio, slicer::Routing::Shorter] {
-        let usual = listing(routing, true, None);
-        for lines in ["\nM106 P2 S0\n; FEATURE", "\n;VT0 H-1\nG90\n", "\nM106 S0\nM106 P2 S0\nM981 S0 "] {
-            assert!(usual.contains(lines), "{lines}");
-        }
-        let other = listing(routing, false, Some(70));
-        assert!(!other.contains("M106 P2"));
-        assert!(other.contains("\n;VT0 H-1\nM106 P3 S178\nG90\n"));
-        assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
+    let usual = listing(true, None);
+    for lines in ["\nM106 P2 S0\n; FEATURE", "\n;VT0 H-1\nG90\n", "\nM106 S0\nM106 P2 S0\nM981 S0 "] {
+        assert!(usual.contains(lines), "{lines}");
     }
+    let other = listing(false, Some(70));
+    assert!(!other.contains("M106 P2"));
+    assert!(other.contains("\n;VT0 H-1\nM106 P3 S178\nG90\n"));
+    assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
 }
 
 /// The spaghetti detector, the power loss recovery and the scan of the first layer belong to the
-/// printer. A listing has them at the same places in any order of the paths.
+/// printer. A listing has them once, however many objects there are.
 #[test]
-fn the_printers_own_lines_do_not_depend_on_the_path_order() {
-    use slicer::{Frame, Routing, Sequence};
+fn a_listing_has_the_printers_own_lines_once() {
     let engine = Slicer::default();
-    let several = prints::plate_with_several();
-    let print = |plate: &Plate, edit: &dyn Fn(&mut Planning)| {
-        let plan = plan_with_templates(&engine, plate, standard(), false, |planning| edit(planning));
+    let own = |plate: &Plate, scan| {
+        let plan = plan_with_templates(&engine, plate, standard(), false, |planning| {
+            planning.job.firmware.scan_first_layer = scan;
+        });
         let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
         assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
         let checks = r.checks().unwrap();
         assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
-        r
+        let lines = (0..r.gcode.line_count()).filter(|&i| r.gcode.frame_for_line(i) == Some(slicer::Frame::Fixed));
+        let text = |i| r.gcode.line(i).unwrap().split(" ;").next().unwrap().to_owned();
+        lines.map(text).collect::<Vec<_>>()
     };
-    // Each with the procedure before it.
-    let own = |r: &Report, frame| {
-        let mut after = None;
-        let lines = (0..r.gcode.line_count()).filter_map(|i| {
-            after = r.gcode.procedure_for_line(i).map(|line| (line.call.kind, line.call.occurrence)).or(after);
-            let line = r.gcode.line(i).unwrap().to_owned();
-            (r.gcode.frame_for_line(i) == Some(frame)).then_some((line, after?))
-        });
-        lines.collect::<Vec<_>>()
-    };
-    let is_studio = |r: &Report| r.plan.obstacle.is_none();
-
-    let studio = print(&several, &|_| {});
-    let shorter = print(&several, &|p| p.routing = Routing::Shorter);
-    assert!(is_studio(&studio) && !is_studio(&shorter));
-    let lines = own(&studio, Frame::Fixed);
-    let texts: Vec<_> = lines.iter().map(|(line, _)| line.split(" ;").next().unwrap()).collect();
-    assert_eq!(
-        texts,
-        [
-            "; MACHINE_START_GCODE_END", ";VT0 H-1", "G90", "G21", "M83", "M981 S1 P20000",
-            "; open powerlost recovery", "M1003 S1", "M976 S1 P1", "M400 P100",
-            "; close powerlost recovery", "M1003 S0", "M106 S0", "M106 P2 S0", "M981 S0 P20000",
-            "; FEATURE: Custom", "; MACHINE_END_GCODE_START",
-        ]
-    );
-    assert_eq!(own(&shorter, Frame::Fixed), lines);
-    // Paths in Studio's order pull the filament for the scan themselves.
-    const SCAN: &str = "\nM1003 S1\nG1 E-0.800 F1800\nM976 S1 P1 ; scan model before printing 2nd layer\n\
-        M400 P100\nG1 E0.800 F1800\n";
-    assert_eq!(own(&studio, Frame::Filament), []);
-    assert_eq!(shorter.gcode.as_str().matches(SCAN).count(), 1);
-
-    // One after the other, the printer looks at the first layer of each.
-    let each = print(&several, &|p| {
-        p.routing = Routing::Shorter;
-        p.sequence = Sequence::ByObject;
-    });
-    assert_eq!(each.gcode.as_str().matches(SCAN).count(), 3);
-    let recovery = |(line, _): &(String, _)| line.starts_with("M1003").then(|| line.clone());
-    let recovery: Vec<_> = own(&each, Frame::Fixed).iter().filter_map(recovery).collect();
-    assert_eq!(recovery, ["M1003 S1", "M1003 S0"].repeat(3));
-
-    // Nothing to pull, nothing to scan, and no second layer.
-    let still = print(&several, &|p| {
-        p.routing = Routing::Shorter;
-        p.machine.retraction.distance_um = 0;
-    });
-    assert_eq!((own(&still, Frame::Fixed), own(&still, Frame::Filament)), (lines, vec![]));
+    let start = ["; MACHINE_START_GCODE_END", ";VT0 H-1", "G90", "G21", "M83", "M981 S1 P20000"];
+    let end = ["M106 S0", "M106 P2 S0", "M981 S0 P20000", "; FEATURE: Custom", "; MACHINE_END_GCODE_START"];
+    let open = ["; open powerlost recovery", "M1003 S1"];
+    let close = ["; close powerlost recovery", "M1003 S0"];
+    let several = plate_with_several();
+    assert_eq!(own(&several, true), [&start[..], &open, &["M976 S1 P1", "M400 P100"], &close, &end].concat());
+    assert_eq!(own(&several, false), [&start[..], &open, &close, &end].concat());
+    // Nothing starts after the first layer.
     let mut low = Plate::new([256.; 2]);
     low.add("low", Mesh::cuboid([0.; 3], [20., 20., 0.2])).unwrap();
-    for (plate, scans) in [(&several, false), (&low, true)] {
-        let of = |routing| {
-            let r = print(plate, &|p| {
-                p.routing = routing;
-                p.job.firmware.scan_first_layer = scans;
-            });
-            assert!(!r.gcode.as_str().contains("M976"));
-            assert_eq!(own(&r, Frame::Filament), []);
-            own(&r, Frame::Fixed)
-        };
-        let [studio, shorter] = [Routing::Studio, Routing::Shorter].map(of);
-        assert_eq!(studio, shorter);
-        assert_eq!(studio.iter().any(|(line, _)| line == "M1003 S1"), !scans);
-    }
+    assert_eq!(own(&low, true), [&start[..], &end].concat());
 }
 
 /// Studio's cooling reads the procedures of a layer with the rest of it. One of them can keep the
@@ -939,7 +903,7 @@ fn loops_of_thin_walls_keep_their_widths() {
     plate.add("tube", tube).unwrap();
     let engine = Slicer::default();
     let plan = plan_with_templates(&engine, &plate, standard(), false, |planning| {
-        planning.classic.as_mut().unwrap().detect_thin_wall = true;
+        planning.classic.detect_thin_wall = true;
     });
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
@@ -1015,7 +979,6 @@ fn a_bed_can_start_anywhere() {
             planning.wall_resolution.max_deviation_um = resolution_um;
             planning.job.firmware.origin_um = origin_um;
             let r = slice_for_x1_carbon(&plate, 0.2, planning);
-            assert!(r.plan.branches.iter().all(slicer::Branch::is_native));
             let checks = r.checks().unwrap();
             assert_eq!(checks.errors(), 0, "{origin_um:?} {:?}", checks.issues);
             brim_of(&r)
@@ -1082,7 +1045,7 @@ fn walls_start_where_those_of_bambu_studio_do() {
             planning.seam_placement_away_from_overhangs = away;
         });
         let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
-        assert!(r.plan.studio.is_some() && r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+        assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
         let checks = r.checks().unwrap();
         assert_eq!(checks.errors(), 0, "{name}: {:?}", checks.issues);
         let (ours, theirs) = (wall_starts(r.gcode.as_str()), theirs.lines().collect::<Vec<_>>());
@@ -1098,7 +1061,6 @@ fn walls_start_where_those_of_bambu_studio_do() {
 #[test]
 fn replay_accepts_the_feeds_that_studio_leaves_out() {
     let accept = |r: Report| {
-        assert!(r.plan.branches[0].is_native());
         let checks = r.checks().unwrap();
         assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
         r
@@ -1186,7 +1148,6 @@ fn templates_get_the_values_of_the_objects_and_not_of_the_paths() {
     let mut plate = Plate::new([256.; 2]);
     let id = plate.add("post", post(9.)).unwrap();
     let first = templates(&engine, &plate, 15);
-    assert!(first.plan.branches[0].is_native());
     // Three layers are empty, and 200 heights of 0.2 add up to slightly more than 40.
     let layers = rendered(&first, "layer_change_gcode");
     assert_eq!(layers.len(), 197);
@@ -1210,83 +1171,14 @@ fn templates_get_the_values_of_the_objects_and_not_of_the_paths() {
     assert!(computed(&moved, "Leveling area") && !computed(&moved, "Fills"));
 }
 
-/// The app shows this. Settings that only Studio's algorithms know do nothing then.
+/// Profiles also bring settings that have no field in the app.
 #[test]
-fn a_plan_says_what_keeps_it_from_studio() {
-    let engine = Slicer::default();
-    let mut plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
-    let first = plate.objects()[0].id;
-    let second = plate.duplicate(first).unwrap();
-    let base = PrintOptions { planning: x1_carbon(), strength: standard(), ..Default::default() };
-    let slice = |plate: &Plate, o: &PrintOptions, infill_connections| {
-        let of_second = Overrides { infill_connections, ..Default::default() };
-        let local = [(second, of_second)].into();
-        let plan = engine.plan_with(plate, o.slice, o.strength, &local, o.planning);
-        engine.slice(plan, &AtomicBool::new(false)).unwrap()
-    };
-    let r = slice(&plate, &base, None);
-    assert!(r.plan.studio.is_some());
-    assert_eq!(r.plan.obstacle, None);
-
-    let mut front = base;
-    front.planning.seam = slicer::Seam::Front;
-    let apart = Some(slicer::InfillConnections::Separate);
-    for (o, connections, object, reason) in [
-        (&base, apart, second, "Max infill turn is not Auto"),
-        (&front, None, first, "Wall seam is Front"),
-        (&front, apart, first, "Wall seam is Front"),
-    ] {
-        let plain = slice(&plate, o, connections);
-        assert!(plain.plan.studio.is_none());
-        assert_eq!(plain.plan.obstacle, Some(slicer::Obstacle { object, reason }));
-        // Rectilinear tops need no surface settings of their own.
-        let unknown = [
-            (OptionKey::SparsePattern, 0., 2.),
-            (OptionKey::InfillDirection, 0., 45.),
-            (OptionKey::TopWidth, 0.42, 0.6),
-            (OptionKey::FirstFillWidth, 0.5, 0.7),
-            (OptionKey::MonotonicTop, 0., 2.),
-            (OptionKey::AutoBrim, 0., 1.),
-            (OptionKey::SmallLoopRadius, 0., 50.),
-            (OptionKey::RaftGap, 0., 0.1),
-            // Less than half a layer is none.
-            (OptionKey::RaftGap, -0.09, -0.1),
-        ];
-        for (key, usual, value) in unknown {
-            let listing = |value| {
-                let mut edited = *o;
-                key.set(&mut edited, value);
-                assert_eq!(key.needs_studio(&edited), value != usual, "{key:?} {value}");
-                slice(&plate, &edited, connections).gcode.fingerprint()
-            };
-            assert_eq!(listing(usual), listing(value), "{key:?}");
-        }
-    }
-
-    // The other algorithms take the back for the seams that only Studio's have.
-    let of_seam = |value| {
-        let mut edited = base;
-        OptionKey::WallSeam.set(&mut edited, value);
-        let studio = OptionKey::WallSeam.needs_studio(&edited);
-        (studio, slice(&plate, &edited, apart).gcode.fingerprint())
-    };
-    let ((none, aligned), (_, rear)) = (of_seam(0.), of_seam(2.));
-    assert!(!none && aligned != rear);
-    assert_eq!([1., 3.].map(of_seam), [(true, rear); 2]);
-
-    let empty = slice(&Plate::default(), &front, None);
-    assert!(empty.plan.studio.is_none() && empty.plan.obstacle.is_none());
-}
-
-/// Profiles also bring settings that have no field and that only Studio's algorithms know. The
-/// app names those that ask for something.
-#[test]
-fn a_plan_names_the_settings_of_profiles_that_need_studio() {
+fn a_listing_follows_the_settings_that_only_profiles_bring() {
     use slicer::{FanSettings, OverhangFan};
     let engine = Slicer::default();
     // It has walls that are partly over air.
     let plate = plate_with("joint", include_bytes!("studio/joint.stl"));
-    let slice = |edit: &dyn Fn(&mut Planning), front: bool| {
+    let slice = |edit: &dyn Fn(&mut Planning)| {
         let mut planning = x1_carbon();
         planning.machine.speed.smooth_coefficient_milli = 0;
         let usual = FanSettings { min_percent: 60, max_percent: 80, ..Default::default() };
@@ -1294,13 +1186,10 @@ fn a_plan_names_the_settings_of_profiles_that_need_studio() {
         planning.job.slowdown.min_layer_ms = 1;
         planning.job.fan = FanSettings { threshold_ms: 2, ..usual };
         edit(&mut planning);
-        if front {
-            planning.seam = slicer::Seam::Front;
-        }
         let plan = engine.plan_with(&plate, Default::default(), standard(), &Default::default(), planning);
-        engine.slice(plan, &AtomicBool::new(false)).unwrap()
+        engine.slice(plan, &AtomicBool::new(false)).unwrap().gcode.fingerprint()
     };
-    // Those with nothing to name, by the layers at the first speed of the fan.
+    // Those without, by the layers at the first speed of the fan.
     let usual = |first| move |p: &mut Planning| p.job.fan.first_layers = first;
     let fan = |degree, percent, lead_ms| {
         move |p: &mut Planning| p.job.fan.overhang = Some(OverhangFan { degree, percent, lead_ms })
@@ -1309,29 +1198,18 @@ fn a_plan_names_the_settings_of_profiles_that_need_studio() {
         move |p: &mut Planning| (p.job.fan.first_layers, p.job.fan.full_layer) = (first, full)
     };
     type Edit<'a> = &'a dyn Fn(&mut Planning);
-    let named: [(Edit, u32, &str); 5] = [
+    let edits: [(Edit, u32, &str); 5] = [
         (&fan(Some(1), 90, 500), 1, "Fan 90% for overhangs from 10%, 0.5 s early"),
         (&fan(Some(0), 61, 0), 1, "Fan 61% for all outer walls"),
         (&full(1, 3), 1, "Full fan from layer 3"),
         (&full(0, 1), 0, "Full fan from layer 1"),
         (&|p| p.machine.speed.smooth_coefficient_milli = 150_000, 1, "Smooth changes of wall speeds"),
     ];
-    for (edit, first, name) in named {
-        let [without, with] = [&usual(first), edit].map(|edit: Edit| slice(edit, true));
-        assert!(with.plan.obstacle.is_some());
-        assert_eq!(with.plan.planning.needs_studio(), [name]);
-        assert_eq!(with.gcode.fingerprint(), without.gcode.fingerprint(), "{name}");
-        // Nor does the stage say that it does what it does not.
-        let cooling = |r: &Report| r.plan.cooling.node.settings.clone();
-        assert_eq!(cooling(&with), cooling(&without));
-        assert_eq!(with.event(&with.plan.cooling).unwrap().action, Action::Reused);
-
-        // With Studio's algorithms it has an effect.
-        let [without, with] = [&usual(first), edit].map(|edit: Edit| slice(edit, false));
-        assert_ne!(with.gcode.fingerprint(), without.gcode.fingerprint(), "{name}");
+    for (edit, first, name) in edits {
+        assert_ne!(slice(edit), slice(&usual(first)), "{name}");
     }
 
-    // A fan that is as fast anyway asks for nothing.
+    // A fan that is as fast anyway changes nothing.
     let nothing: [(Edit, u32); 5] = [
         (&usual(1), 1),
         (&fan(None, 90, 500), 1),
@@ -1340,8 +1218,6 @@ fn a_plan_names_the_settings_of_profiles_that_need_studio() {
         (&full(2, 3), 2),
     ];
     for (edit, first) in nothing {
-        let r = slice(edit, false);
-        assert!(r.plan.planning.needs_studio().is_empty());
-        assert_eq!(r.gcode.fingerprint(), slice(&usual(first), false).gcode.fingerprint());
+        assert_eq!(slice(edit), slice(&usual(first)));
     }
 }

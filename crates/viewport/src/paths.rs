@@ -155,7 +155,7 @@ impl Feature {
             | Self::GapPaths
             | Self::GapCoverage
             | Self::GapInterior => b.gap_fill.is_some(),
-            Self::GapStarts => b.gap_fill.is_some() || b.top_raster.is_some() || b.is_native(),
+            Self::GapStarts => true,
             Self::TopMaterial | Self::TopResidual | Self::TopGaps => b.top_raster.is_some(),
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
@@ -167,13 +167,7 @@ impl Feature {
             Self::NarrowArea | Self::NarrowStrokes => b.solids.bands.is_some(),
             Self::BandInterior => b.solids.band_interior.is_some(),
             Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
-            Self::SolidPaths => {
-                b.solids.rims.is_some()
-                    || b.solids.areas.is_some()
-                    || b.surfaces.is_some()
-                    || b.is_native()
-            }
-            _ => !self.is_bridge() || b.bridge_node(true).is_some(),
+            _ => true,
         }
     }
 
@@ -255,8 +249,8 @@ impl Feature {
 
     pub fn regions(self, b: &Branch) -> Option<&LayerPort<Regions>> {
         Some(match self {
-            Self::InternalSpan => b.bridge_areas(true)?,
-            Self::ExternalSpan => b.bridge_areas(false)?,
+            Self::InternalSpan => b.bridge_areas(true),
+            Self::ExternalSpan => b.bridge_areas(false),
             Self::SliceClosing | Self::Regions => &b.regions,
             Self::HopAreas => b.hop_areas.as_ref()?,
             Self::InternalRegions => b.internal_regions.as_ref()?,

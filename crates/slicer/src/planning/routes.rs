@@ -345,42 +345,6 @@ impl RouteSelection {
 
 type LayerPrices = Vec<Artifact<Vec<RouteCost>>>;
 
-// A schedule needs membership only. Candidate geometry, prices and
-// XY placement can all change without changing this projection, unless
-// Studio's route decides on the order of the objects.
-pub(crate) fn schedule(
-    branches: &[crate::Branch],
-    route: Option<&crate::native::RouteBranch>,
-    sequence: super::Sequence,
-) -> Port<Schedule> {
-    let orders = Port::gather(branches.iter().map(|b| b.order.all()).collect());
-    let visits = if let Some(route) = route {
-        orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
-            let visits = layers.iter().flat_map(|printed| {
-                let layer = printed.step.layer;
-                printed.order.iter().map(move |&slot| Visit { slot, layer })
-            });
-            visits.filter(|visit| !stacks[visit.slot][visit.layer.0].is_empty()).collect()
-        })
-    } else {
-        orders.derive("Visits", |stacks| {
-            let mut visits = Schedule::new();
-            for (slot, orders) in stacks.iter().enumerate() {
-                for (i, order) in orders.iter().enumerate() {
-                    if !order.is_empty() {
-                        visits.push(Visit {
-                            slot,
-                            layer: crate::LayerId(i),
-                        });
-                    }
-                }
-            }
-            visits
-        })
-    };
-    visits.then(sequence)
-}
-
 // Omit physical heights, object IDs and absolute origin from the search.
 // Round to the deposition grid *before* taking relative positions.
 pub(crate) fn build(

@@ -5,8 +5,8 @@
 mod air;
 use super::{BridgeDirection, BridgeSurface, Detection, Surfaces, footprint, surface_bytes};
 use crate::{
-    BeadShape, FillAreas, Regions,
-    bead::Line,
+    FillAreas, Regions,
+    bead::{BeadShape, Line},
     geometry::{self, FinePolygons, FineRegions},
     stages::Normalize,
 };

@@ -269,12 +269,11 @@ impl SeamBranch {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        // Studio's algorithms are not used for `Seam::Front`.
         let position = match planning.seam {
             Seam::Aligned => Position::Aligned,
             Seam::Nearest => Position::Nearest,
             Seam::Random => Position::Random,
-            Seam::Rear | Seam::Front => Position::Rear,
+            Seam::Rear => Position::Rear,
         };
         let seen = matches!(position, Position::Aligned | Position::Nearest).then(|| mesh.then(See));
         // The setting decides whether the stage is there.

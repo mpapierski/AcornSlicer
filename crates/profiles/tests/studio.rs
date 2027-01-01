@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use profiles::{Id, Job, OptionKey, Registry, Resolved};
 use serde_json::json;
-use slicer::{Action, Branch, MoveKind, PrintOptions, Report, Slicer};
+use slicer::{Action, MoveKind, PrintOptions, Report, Slicer};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -65,12 +65,10 @@ impl Print {
         (resolved, report)
     }
 
-    /// Slice with Studio's algorithms, and nothing to complain about.
+    /// Slice with nothing to complain about.
     fn good(&self, job: &Job) -> Report {
         let (resolved, r) = self.slice(job);
-        assert_eq!(r.plan.obstacle, None);
         assert_eq!(r.plan.branches.len(), 3);
-        assert!(r.plan.branches.iter().all(Branch::is_native));
         assert_eq!(resolved.warnings, [""; 0]);
         assert!(r.machine.validation.warnings.is_empty(), "{:?}", r.machine.validation.warnings);
         assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);

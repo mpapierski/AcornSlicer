@@ -398,34 +398,6 @@ pub(super) fn targets(info: Div, walls: &slicer::WallPaths, points: &[Point]) ->
         .child(hint("Green marks external targets and orange marks inner targets. Wall starts projects each target onto its loop."))
 }
 
-pub(super) fn local_order(
-    info: Div,
-    part: &slicer::PlacedPaths,
-    layer: LayerId,
-    paths: &[slicer::LocalPath],
-) -> Div {
-    let mut drawing = Drawing::default();
-    let mut last = None;
-    part.for_each_segment(layer, paths, |a, b, _, _| {
-        if let Some(prev) = last {
-            if prev != a {
-                drawing.gaps.push([prev, a]);
-            }
-        } else {
-            drawing.starts.push(a);
-        }
-        drawing.walls.push([a, b]);
-        last = Some(b);
-    });
-    let Some(exit) = last else {
-        return info.child(hint("No paths on this layer."));
-    };
-    drawing.samples.push(exit);
-    info.child(drawing.plot()).child(hint(
-        "Green marks entry, blue marks exit and orange shows direct gaps between paths.",
-    ))
-}
-
 fn visit(plan: &PrintPlan, object: mesh::ObjectId, layer: LayerId) -> Option<Drawing> {
     let visit = plan
         .by_object
@@ -560,10 +532,7 @@ mod tests {
             Default::default(),
             Default::default(),
             &Default::default(),
-            slicer::Planning {
-                travel: slicer::Travel::Lift,
-                ..Default::default()
-            },
+            Default::default(),
         );
         let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
         for id in [a, b] {
@@ -571,7 +540,11 @@ mod tests {
                 let drawing = visit(&r.machine.print, id, layer).unwrap();
                 assert_eq!(drawing.starts.len(), 2);
                 assert_eq!(drawing.gaps.len(), 1);
-                assert_eq!(drawing.gaps[0], [drawing.starts[0], drawing.starts[1]]);
+                // The first loop ends before its start, and leaves a gap for the seam.
+                let [from, to] = drawing.gaps[0];
+                let seam = [0, 1].map(|i| (from[i] - drawing.starts[0][i]).abs());
+                assert_eq!(seam.iter().sum::<i64>(), i64::from(r.plan.planning.seam_gap_um));
+                assert_eq!(to, drawing.starts[1]);
                 assert_eq!(drawing.walls[0][0], drawing.starts[0]);
             }
         }

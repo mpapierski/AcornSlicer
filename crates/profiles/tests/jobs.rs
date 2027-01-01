@@ -27,28 +27,22 @@ fn computed(r: &Report) -> BTreeSet<&'static str> {
         .collect()
 }
 /// The options of our first printer: ours, and what Studio has for settings that a preset leaves open.
+/// Those are also the defaults of the slicer, except for the two that the tool and the material have.
 fn defaults() -> PrintOptions {
     use slicer::*;
     let mut o = PrintOptions::default();
     let p = &mut o.planning;
-    p.routing = Routing::Studio;
-    p.plane_side = mesh::PlaneSide::Below;
-    p.section_xy = SectionXY::Centered;
-    p.section_z = SectionZ::Centered;
-    p.min_layer_um = 50;
     p.slice_closing_radius_um = 49;
-    p.bridges.enabled = true;
-    p.classic = Some(ClassicSettings { top_one_wall: TopOneWall::All, ..Default::default() });
-    p.surfaces = Some(SurfaceSettings {
+    p.classic.top_one_wall = TopOneWall::All;
+    p.surfaces = SurfaceSettings {
         minimum_sparse_area_milli_mm2: 15_000,
         top_pattern: TopPattern::Rectilinear,
         monotonic_bottom: false,
         monotonic_sub_top: true,
-    });
+    };
     p.vertical_shell = VerticalShell::Enabled;
     p.detect_narrow_internal_solid_infill = true;
     p.detect_floating_vertical_shell = true;
-    p.bead_shape = BeadShape::Rounded;
     p.infill_overlap_percent = 15;
     p.brim.auto = true;
     p.brim.support_mm_s = Speed::new(80);
@@ -58,11 +52,13 @@ fn defaults() -> PrintOptions {
     p.seam_gap_um = 60;
     p.loop_direction = LoopDirection::CounterClockwise;
     p.raft_gap_nm = 100_000;
-    p.job.fan.min_percent = 100;
     let speed = &mut p.machine.speed;
     speed.small_loop = SpeedOrPercent::percent(50);
     speed.vertical_shell = SpeedOrPercent::percent(80);
     speed.smooth_coefficient_milli = 80_000;
+    assert_eq!(o, PrintOptions::default());
+    o.planning.min_layer_um = 50;
+    o.planning.job.fan.min_percent = 100;
     o
 }
 fn plate() -> Plate {
@@ -147,14 +143,13 @@ fn optional_installed_bambu_round_trip() {
         return;
     };
     let x = r.job_for(&a, None).unwrap();
-    let (r, a, b) = (&r, &a, &b);
-    let mut h = r.job_for(b, Some(&x)).unwrap();
+    let mut h = r.job_for(&b, Some(&x)).unwrap();
     assert_eq!(h.materials.len(), 2);
-    assert!(!r.printers[a].meta.procedures.is_empty());
+    assert!(!r.printers[&a].meta.procedures.is_empty());
     let mut p = plate();
     let s = Slicer::default();
-    let first = preview(&s, r, &x, &mut p);
-    let second = preview(&s, r, &h, &mut p);
+    let first = preview(&s, &r, &x, &mut p);
+    let second = preview(&s, &r, &h, &mut p);
     eprintln!("X1C → H2C · {:?}", computed(&second));
     // Machine-specific wiping and lift policy can change XYZ travel. The
     // placed deposits and their original gaps must be identical.
@@ -173,20 +168,20 @@ fn optional_installed_bambu_round_trip() {
     }
     let mut other = h.clone();
     other.active_tool = 1 - h.active_tool;
-    let swapped = preview(&s, r, &other, &mut p);
+    let swapped = preview(&s, &r, &other, &mut p);
     // The other tool has another area, where Studio's brims end. These are far from its edges and stay
     // the same.
     assert_eq!(computed(&swapped), BTreeSet::from(["Brims", "Validation"]));
     let petg = r
-        .materials_for(b)
+        .materials_for(&b)
         .find(|m| r.materials[*m].data.kind == "PETG")
         .unwrap();
     h.materials[h.active_tool] = petg.clone();
-    let third = preview(&s, r, &h, &mut p);
+    let third = preview(&s, &r, &h, &mut p);
     eprintln!("PLA → PETG · {:?}", computed(&third));
     assert_eq!(deposits(&first), deposits(&third));
     assert_eq!(third.run.stats(&third.plan.deposits.node).computed, 0);
-    if second.plan.planning.check_infill_links() == third.plan.planning.check_infill_links()
+    if second.plan.planning.reduce_infill_retraction == third.plan.planning.reduce_infill_retraction
         && second.plan.planning.wipe == third.plan.planning.wipe
         && second.plan.planning.hop == third.plan.planning.hop
         && second.plan.planning.machine.retraction == third.plan.planning.machine.retraction
@@ -197,9 +192,9 @@ fn optional_installed_bambu_round_trip() {
         );
         assert_eq!(third.run.stats(&third.plan.print.node).computed, 0);
     }
-    let returned = r.job_for(a, Some(&h)).unwrap();
+    let returned = r.job_for(&a, Some(&h)).unwrap();
     assert_eq!(r.materials[&returned.materials[0]].data.kind, "PETG");
-    assert!(computed(&preview(&s, r, &x, &mut p)).is_empty());
+    assert!(computed(&preview(&s, &r, &x, &mut p)).is_empty());
 }
 
 #[test]

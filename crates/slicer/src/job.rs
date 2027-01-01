@@ -139,11 +139,6 @@ impl FanSettings {
     pub(crate) fn at_start(&self) -> Option<u32> {
         (self.first_layers > 0).then_some(self.first_percent)
     }
-
-    /// Without what only Studio's order knows.
-    pub(crate) fn of_any_order(self) -> Self {
-        Self { full_layer: 0, overhang: None, ..self }
-    }
 }
 
 impl Default for FanSettings {
@@ -214,9 +209,6 @@ pub enum JobAction {
     Prime {
         hundredths_mm3: u32,
     },
-    Dwell {
-        ms: u32,
-    },
     Park {
         to: Position,
     },
@@ -239,7 +231,6 @@ impl JobAction {
             Self::Prime { hundredths_mm3 } => {
                 format!("Prime · {:.2} mm³", hundredths_mm3 as f64 / 100.)
             }
-            Self::Dwell { ms } => format!("Cooling wait · {:.3} s", ms as f64 / 1000.),
             Self::Park { to } => format!("Park · Z {:.3} mm", to[2] as f64 / 1000.),
             Self::FinishMoves => "Finish moves".into(),
             Self::HeatersOff => "Heaters off".into(),
@@ -316,9 +307,8 @@ type CoolingAndMarks = (Artifact<crate::CoolingPlan>, Artifact<Vec<crate::native
 
 #[derive(Hash)]
 pub(crate) struct AssembleJob {
-    /// Studio heats for the first layer, also if nothing is on the bed. Without this, the job
-    /// begins with the temperatures of the first path.
-    pub start: Option<Targets>,
+    /// Of the first layer, for which Studio heats also if nothing is on the bed.
+    pub start: Targets,
 }
 impl Stage for AssembleJob {
     type Input = (
@@ -336,7 +326,7 @@ impl Stage for AssembleJob {
         let (targets, cooling) = &*input.1;
         let (cooling, marks) = &**cooling;
         let controls = &cooling.controls;
-        if targets.len() != controls.len() || !(marks.is_empty() || marks.len() == controls.len()) {
+        if targets.len() != controls.len() || marks.len() != controls.len() {
             return Err("Job layer plans disagree".into());
         }
         let mut events = vec![];
@@ -363,13 +353,13 @@ impl Stage for AssembleJob {
                 JobAction::Temperature { heater, celsius, wait: wait && celsius > 0 }
             })
         };
-        let mut previous = self.start.filter(|_| !targets.is_empty());
+        let first = self.start;
+        let mut previous = (!targets.is_empty()).then_some(first);
         let mut auxiliary = None;
         use JobPhase::*;
         previous.into_iter().flat_map(|start| changes(None, start)).for_each(|action| add(Startup, 0, action));
-        for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
-            let studio = marks.get(i);
-            if let Some((at, first)) = studio.and_then(|marks| marks.restart).zip(self.start) {
+        for ((&target, control), marks) in targets.iter().zip(controls).zip(marks.iter()) {
+            if let Some(at) = marks.restart {
                 // Studio leaves out only a temperature of the bed that is set already.
                 let bed = (previous.map(|old| old.bed_c) != Some(first.bed_c))
                     .then_some((Heater::Bed, first.bed_c));
@@ -380,12 +370,11 @@ impl Stage for AssembleJob {
                 previous = Some(first);
                 auxiliary = None;
             }
-            let start = control.run.moves.start;
-            let [at, heats] = studio.map_or([start; 2], |marks| [marks.change, marks.temperatures]);
+            let at = marks.change;
             let phase_at = |at| if at == 0 { Startup } else { Layer };
             let phase = if previous.is_some() { Layer } else { Startup };
-            let heat: Vec<_> =
-                changes(previous, target).map(|action| (phase, heats, action)).collect();
+            let heat = changes(previous, target).map(|action| (phase, marks.temperatures, action));
+            let heat: Vec<_> = heat.collect();
             let fan = |moment| {
                 let turns = control.fan_turns.iter().filter(move |turn| turn.moment == moment);
                 turns.map(move |turn| {
@@ -400,21 +389,13 @@ impl Stage for AssembleJob {
                 air.push((phase_at(at), at, JobAction::AuxiliaryFan { percent }));
             }
             air.extend(fan(Moment::BeforeTemperatures));
-            let order = if studio.is_some() { [air, heat] } else { [heat, air] };
-            order.into_iter().flatten().for_each(|(phase, at, action)| add(phase, at, action));
+            air.into_iter().chain(heat).for_each(|(phase, at, action)| add(phase, at, action));
             if at == 0 {
                 for &action in &life.startup {
                     add(Startup, 0, action);
                 }
             }
             fan(Moment::Layer).for_each(|(phase, at, action)| add(phase, at, action));
-            if control.dwell_ms > 0 {
-                add(
-                    Layer,
-                    control.run.moves.end,
-                    JobAction::Dwell { ms: control.dwell_ms },
-                );
-            }
             previous = Some(target);
         }
         if let Some(last) = controls.last() {

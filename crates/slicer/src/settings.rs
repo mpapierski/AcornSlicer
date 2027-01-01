@@ -1,8 +1,5 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
-use crate::{
-    Density, InfillConnections, OverhangFan, OwnSpeed, Planning, Seam, SparsePattern, Speed, Strength,
-    TopPattern,
-};
+use crate::{Density, OwnSpeed, Planning, Seam, SparsePattern, Speed, Strength, TopPattern};
 use mesh::SliceSettings;
 
 /// Numeric settings, in slicer units, before per-object overrides.
@@ -54,7 +51,6 @@ pub enum OptionKey {
     WallSeam,
     SeamsAvoidOverhangs,
     InfillOverlap,
-    InfillConnectionLength,
     LineWidth,
     OuterWidth,
     InnerWidth,
@@ -165,7 +161,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 109] = [
+    pub const ALL: [OptionKey; 108] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -210,7 +206,6 @@ impl OptionKey {
         OptionKey::Infill,
         Self::SparsePattern,
         Self::InfillDirection,
-        Self::InfillConnectionLength,
         OptionKey::Diameter,
         OptionKey::Multiplier,
         OptionKey::MaxFlow,
@@ -281,6 +276,7 @@ impl OptionKey {
         let w = o.planning.widths;
         let m = &o.planning.machine;
         let p = &o.planning.profile;
+        let (classic, surfaces) = (&o.planning.classic, &o.planning.surfaces);
         match self {
             Self::FirstNozzle => o.planning.job.thermal.first_nozzle_c as f32,
             Self::Nozzle => o.planning.job.thermal.nozzle_c as f32,
@@ -304,11 +300,6 @@ impl OptionKey {
             Self::BrimGap => o.planning.brim.gap_um as f32 / 1000.,
             Self::SupportSpeed => o.planning.brim.support_mm_s.mm_s() as f32,
             Self::RaftGap => (f64::from(o.planning.raft_gap_nm) / 1e6) as f32,
-            Self::InfillConnectionLength => match o.strength.infill_connections {
-                InfillConnections::Studio => -1.,
-                InfillConnections::Separate => 0.,
-                InfillConnections::Limited(um) => um as f32 / 1000.,
-            },
             Self::InfillOverlap => o.planning.infill_overlap_percent as f32,
             Self::SeamGap => o.planning.seam_gap_um as f32 / 1000.,
             Self::WallSeam => match o.planning.seam {
@@ -316,7 +307,6 @@ impl OptionKey {
                 Seam::Nearest => 1.,
                 Seam::Rear => 2.,
                 Seam::Random => 3.,
-                Seam::Front => 4.,
             },
             Self::SeamsAvoidOverhangs => u8::from(o.planning.seam_placement_away_from_overhangs).into(),
             Self::SliceClosingRadius => o.planning.slice_closing_radius_um as f32 / 1000.,
@@ -351,53 +341,24 @@ impl OptionKey {
             Self::FirstFillSpeed => optional(m.speed.first_fill_mm_s),
             Self::InfillSpeed => m.speed.infill_mm_s.mm_s() as f32,
             Self::GapSpeed => m.speed.gap_mm_s.mm_s() as f32,
-            Self::GapFilter => {
-                o.planning
-                    .classic
-                    .unwrap_or_default()
-                    .filter_out_gap_fill_um as f32
-                    / 1000.
-            }
-            Self::ThinWalls => {
-                u8::from(o.planning.classic.is_some_and(|s| s.detect_thin_wall)) as f32
-            }
-            Self::OverhangWalls => {
-                u8::from(o.planning.classic.is_some_and(|s| s.detect_overhang_wall)) as f32
-            }
-            Self::SingleTopWall => match o.planning.classic.unwrap_or_default().top_one_wall {
+            Self::GapFilter => classic.filter_out_gap_fill_um as f32 / 1000.,
+            Self::ThinWalls => u8::from(classic.detect_thin_wall).into(),
+            Self::OverhangWalls => u8::from(classic.detect_overhang_wall).into(),
+            Self::SingleTopWall => match classic.top_one_wall {
                 crate::TopOneWall::Off => 0.,
                 crate::TopOneWall::All => 1.,
                 crate::TopOneWall::Topmost => 2.,
             },
-            Self::MonotonicSubTop => {
-                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_sub_top)) as f32
-            }
-            Self::MonotonicBottom => {
-                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_bottom)) as f32
-            }
-            Self::MonotonicTop => match o.planning.surfaces.unwrap_or_default().top_pattern {
+            Self::MonotonicSubTop => u8::from(surfaces.monotonic_sub_top).into(),
+            Self::MonotonicBottom => u8::from(surfaces.monotonic_bottom).into(),
+            Self::MonotonicTop => match surfaces.top_pattern {
                 TopPattern::Rectilinear => 0.,
                 TopPattern::MonotonicLines => 1.,
                 TopPattern::Monotonic => 2.,
             },
-            Self::MinimumSparseArea => {
-                o.planning
-                    .surfaces
-                    .unwrap_or_default()
-                    .minimum_sparse_area_milli_mm2 as f32
-                    / 1000.
-            }
-            Self::TopAreaThreshold => {
-                o.planning
-                    .classic
-                    .unwrap_or_default()
-                    .top_area_threshold_percent as f32
-            }
-            Self::SingleFirstWall => u8::from(
-                o.planning
-                    .classic
-                    .is_some_and(|s| s.only_one_wall_first_layer),
-            ) as f32,
+            Self::MinimumSparseArea => surfaces.minimum_sparse_area_milli_mm2 as f32 / 1000.,
+            Self::TopAreaThreshold => classic.top_area_threshold_percent.into(),
+            Self::SingleFirstWall => u8::from(classic.only_one_wall_first_layer).into(),
             Self::BridgeAngle => o.planning.bridges.angle_degrees as f32,
             Self::BridgeFlow => o.planning.bridges.flow_permille as f32 / 1000.,
             Self::ThickBridges => u8::from(o.planning.bridges.thick_external) as f32,
@@ -451,36 +412,11 @@ impl OptionKey {
         }
     }
 
-    /// Whether the value asks for what only Studio's algorithms do. Where a plate has an
-    /// `Obstacle`, it has no effect.
-    #[must_use]
-    pub fn needs_studio(self, o: &PrintOptions) -> bool {
-        let w = o.planning.widths;
-        match self {
-            Self::SparsePattern => o.strength.sparse_pattern != SparsePattern::default(),
-            Self::InfillDirection => o.strength.infill_degrees != 0,
-            // Other algorithms fill tops like all solid areas, and the first layer like its walls.
-            Self::TopWidth => w.top_um != w.solid_um,
-            Self::FirstFillWidth => w.first_fill_um.is_some_and(|um| Some(um) != w.first_um),
-            Self::MonotonicTop => {
-                o.planning.surfaces.is_some_and(|s| s.top_pattern == TopPattern::Monotonic)
-            }
-            Self::AutoBrim => o.planning.brim.auto,
-            Self::WallSeam => matches!(o.planning.seam, Seam::Nearest | Seam::Random),
-            Self::SeamsAvoidOverhangs => {
-                o.planning.seam_placement_away_from_overhangs && o.planning.seam == Seam::Rear
-            }
-            Self::SmallLoopRadius => o.planning.machine.speed.small_loop_um > 0,
-            // It matters below an object that starts above the bed.
-            Self::RaftGap => o.planning.raft_gap(crate::Heights::from(o.slice).normal_um),
-            _ => false,
-        }
-    }
-
     pub fn set(self, o: &mut PrintOptions, v: f32) {
         let w = &mut o.planning.widths;
         let m = &mut o.planning.machine;
         let p = &mut o.planning.profile;
+        let (classic, surfaces) = (&mut o.planning.classic, &mut o.planning.surfaces);
         match self {
             Self::FirstNozzle => o.planning.job.thermal.first_nozzle_c = v as u32,
             Self::Nozzle => o.planning.job.thermal.nozzle_c = v as u32,
@@ -506,16 +442,6 @@ impl OptionKey {
             Self::ApproachLift => o.planning.job.approach.lift_um = (v * 1000.).round() as u32,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths = (v * 100.).round() as u32,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um = (v * 1000.).round() as u32,
-            Self::InfillConnectionLength => {
-                o.strength.infill_connections = if v < 0. {
-                    InfillConnections::Studio
-                } else {
-                    match (v * 1000.).round() as u32 {
-                        0 => InfillConnections::Separate,
-                        um => InfillConnections::Limited(um),
-                    }
-                }
-            }
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
             Self::AutoBrim => o.planning.brim.auto = v != 0.,
@@ -525,11 +451,10 @@ impl OptionKey {
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::WallSeam => {
                 o.planning.seam = match v.round() as u8 {
-                    0 => Seam::Aligned,
                     1 => Seam::Nearest,
+                    2 => Seam::Rear,
                     3 => Seam::Random,
-                    4 => Seam::Front,
-                    _ => Seam::Rear,
+                    _ => Seam::Aligned,
                 }
             }
             Self::SeamsAvoidOverhangs => o.planning.seam_placement_away_from_overhangs = v != 0.,
@@ -577,59 +502,32 @@ impl OptionKey {
             Self::FirstFillSpeed => m.speed.first_fill_mm_s = positive(v),
             Self::InfillSpeed => m.speed.infill_mm_s = speed(v),
             Self::GapSpeed => m.speed.gap_mm_s = speed(v),
-            Self::GapFilter => {
-                o.planning
-                    .classic
-                    .get_or_insert_default()
-                    .filter_out_gap_fill_um = (v * 1000.).round() as u32
-            }
-            Self::ThinWalls => {
-                o.planning.classic.get_or_insert_default().detect_thin_wall = v != 0.
-            }
-            Self::OverhangWalls => {
-                o.planning.classic.get_or_insert_default().detect_overhang_wall = v != 0.
-            }
+            Self::GapFilter => classic.filter_out_gap_fill_um = (v * 1000.).round() as u32,
+            Self::ThinWalls => classic.detect_thin_wall = v != 0.,
+            Self::OverhangWalls => classic.detect_overhang_wall = v != 0.,
             Self::SingleTopWall => {
-                o.planning.classic.get_or_insert_default().top_one_wall = match v.round() as u8 {
+                classic.top_one_wall = match v.round() as u8 {
                     1 => crate::TopOneWall::All,
                     2 => crate::TopOneWall::Topmost,
                     _ => crate::TopOneWall::Off,
                 }
             }
-            Self::MonotonicSubTop => {
-                o.planning
-                    .surfaces
-                    .get_or_insert_default()
-                    .monotonic_sub_top = v >= 0.5
-            }
-            Self::MonotonicBottom => {
-                o.planning.surfaces.get_or_insert_default().monotonic_bottom = v >= 0.5
-            }
+            Self::MonotonicSubTop => surfaces.monotonic_sub_top = v >= 0.5,
+            Self::MonotonicBottom => surfaces.monotonic_bottom = v >= 0.5,
             Self::MonotonicTop => {
-                o.planning.surfaces.get_or_insert_default().top_pattern = match v.round() as u8 {
+                surfaces.top_pattern = match v.round() as u8 {
                     1 => TopPattern::MonotonicLines,
                     2 => TopPattern::Monotonic,
                     _ => TopPattern::Rectilinear,
                 }
             }
             Self::MinimumSparseArea => {
-                o.planning
-                    .surfaces
-                    .get_or_insert_default()
-                    .minimum_sparse_area_milli_mm2 = (v * 1000.).round() as u32
+                surfaces.minimum_sparse_area_milli_mm2 = (v * 1000.).round() as u32
             }
             Self::TopAreaThreshold => {
-                o.planning
-                    .classic
-                    .get_or_insert_default()
-                    .top_area_threshold_percent = v.clamp(0., 500.).round() as u16
+                classic.top_area_threshold_percent = v.clamp(0., 500.).round() as u16
             }
-            Self::SingleFirstWall => {
-                o.planning
-                    .classic
-                    .get_or_insert_default()
-                    .only_one_wall_first_layer = v != 0.
-            }
+            Self::SingleFirstWall => classic.only_one_wall_first_layer = v != 0.,
             Self::BridgeAngle => o.planning.bridges.angle_degrees = v.round() as u16,
             Self::BridgeFlow => o.planning.bridges.flow_permille = (v * 1000.).round() as u32,
             Self::ThickBridges => o.planning.bridges.thick_external = v != 0.,
@@ -690,40 +588,6 @@ impl OptionKey {
             OptionKey::BedWidth => o.bed_size[0] = v,
             OptionKey::BedDepth => o.bed_size[1] = v,
         }
-    }
-}
-
-impl Planning {
-    /// As `OptionKey::needs_studio()`, for what profiles set and no key does: what each of those
-    /// settings asks for.
-    #[must_use]
-    pub fn needs_studio(&self) -> Vec<String> {
-        let fan = self.job.fan;
-        let mut out = Vec::new();
-        if let Some(OverhangFan { degree: Some(degree), percent, lead_ms }) = fan.overhang
-            && percent > if fan.keeps_running { fan.min_percent } else { 0 }
-        {
-            // The thresholds that Studio offers.
-            let of = match degree {
-                0 => "all outer walls",
-                1 => "overhangs from 10%",
-                2 => "overhangs from 25%",
-                3 => "overhangs from 50%",
-                4 => "overhangs from 75%",
-                _ => "overhangs from 95%",
-            };
-            let lead = f64::from(lead_ms) / 1000.;
-            let early = if lead_ms > 0 { format!(", {lead} s early") } else { String::new() };
-            out.push(format!("Fan {percent}% for {of}{early}"));
-        }
-        // On the first layers it is as slow as they ask for.
-        if fan.full_layer > 0 && (fan.first_layers == 0 || fan.full_layer > fan.first_layers + 1) {
-            out.push(format!("Full fan from layer {}", fan.full_layer));
-        }
-        if self.machine.speed.smooth_coefficient_milli > 0 {
-            out.push("Smooth changes of wall speeds".into());
-        }
-        out
     }
 }
 
@@ -808,7 +672,6 @@ impl Switch {
             .into(),
             Self::ArcFitting => on(p.curves == crate::Curves::Arcs).into(),
             Self::LoopDirection => match p.loop_direction {
-                crate::LoopDirection::Source => "original",
                 crate::LoopDirection::CounterClockwise => "counterclockwise",
                 crate::LoopDirection::Clockwise => "clockwise",
             }

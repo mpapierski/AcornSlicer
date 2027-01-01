@@ -5,7 +5,7 @@ use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
 use crate::native::{Grounds, Start, one_by_one};
 use crate::{
     DepositPlan, Gap, HopSettings, HopStrategy, LiftKind, Placement, Planning, Position,
-    RetractionDecision, RetractionSettings, TransferPlan, WipeSettings, machine::xy_um,
+    RetractionDecision, RetractionSettings, TransferPlan, machine::xy_um,
 };
 use pipeline::{Artifact, LayerId, Result, Stage};
 use studio::extrusion::Role;
@@ -15,7 +15,6 @@ pub struct TransferAudit {
     pub gaps: usize,
     pub pairs: usize,
     pub wipes: usize,
-    pub loop_wipes: usize,
     pub normal: usize,
     pub slopes: usize,
     pub spirals: usize,
@@ -24,38 +23,34 @@ pub struct TransferAudit {
     pub issues: Vec<Issue>,
 }
 
+/// Studio's moves are not derived again, but have to be safe. For that the strategy of lifts and
+/// the wipe make no difference, so that the settings are without them.
 #[derive(Hash)]
 pub(super) struct Audit {
     retract: RetractionSettings,
     hop: HopSettings,
-    wipe: Option<WipeSettings>,
-    /// Studio's own moves are not derived again, but have to be safe. For that the strategy of
-    /// lifts and the wipe make no difference, so that the settings above are without them.
-    native: bool,
     /// With `reduce_infill_retraction`: how close to walls the nozzle does not go far without a
     /// retraction, in micrometres.
     beside_um: Option<u32>,
     /// There are several objects, and each is finished before the next begins.
     one_by_one: bool,
-    /// Where the nozzle may go after the last path, if Studio wrote the way.
+    /// Where the nozzle may go after the last path, if the listing has the way.
     departure: Option<[Position; 2]>,
     /// Where the bed starts for the machine.
     origin_um: crate::Point,
 }
 impl Audit {
-    pub(super) fn new(p: &Planning, native: bool, objects: usize, bed_um: Option<[i64; 2]>) -> Self {
+    pub(super) fn new(p: &Planning, objects: usize, bed_um: Option<[i64; 2]>) -> Self {
         let [x, y] = p.job.firmware.origin_um;
         let hop = p.hop.effective();
         let high = |[w, d]: [i64; 2]| [x + w, y + d, p.profile.build_height_um.into()];
         Self {
-            native,
-            beside_um: (native && p.reduce_infill_retraction).then(|| p.wall_proximity_um()),
+            beside_um: p.reduce_infill_retraction.then(|| p.wall_proximity_um()),
             one_by_one: one_by_one(p.sequence, objects),
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             origin_um: [x, y],
             retract: p.machine.retraction,
-            hop: if native { HopSettings { strategy: HopStrategy::default(), ..hop } } else { hop },
-            wipe: (!native && p.coordinated_wipe()).then_some(p.wipe),
+            hop: HopSettings { strategy: HopStrategy::default(), ..hop },
         }
     }
 }
@@ -68,7 +63,7 @@ impl Stage for Audit {
     type Input = Pair<Moves, Pair<Pair<Vec<(Start, Role)>, Vec<usize>>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 21;
+    const VERSION: u32 = 22;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -88,10 +83,9 @@ impl Stage for Audit {
             return Ok(audit);
         }
         let mut errors = Checks::default();
-        let filled: Vec<_> = routes.iter().map(|t| t.gap).collect();
-        let gaps = if self.native { &filled } else { &*plan.gaps };
+        let gaps: &Vec<_> = &routes.iter().map(|t| t.gap).collect();
         let printed = Printed { plan, gaps, starts };
-        if !printed.fills_gaps() || self.native && starts.len() != plan.deposits.len() {
+        if !printed.fills_gaps() || starts.len() != plan.deposits.len() {
             errors.note(0, Severity::Error, "Transfers do not fill the gaps of the plan");
         }
         let mut count = 0;
@@ -110,7 +104,7 @@ impl Stage for Audit {
                     let legs = pending.iter().filter(|(_, s)| goes(s)).count();
                     let way = gaps.get(audit.gaps).filter(|gap| gap.before_deposit == count);
                     let arrived = way.is_none() || routes.get(audit.gaps).is_none_or(|t| legs >= t.points.len());
-                    self.native && arrived && pulled.abs() <= E_STEP_NM * 64
+                    arrived && pulled.abs() <= E_STEP_NM * 64
                 }
                 _ => false,
             };
@@ -119,14 +113,11 @@ impl Stage for Audit {
                 continue;
             }
             // Only the order of the commands says what these are for.
-            let moves = |pending: &[(usize, Sample)]| {
-                pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
-            };
             let index = count;
             count += 1;
             let start = last.replace(s.xyz_nm).flatten();
             if gaps.get(audit.gaps).is_none_or(|g| g.before_deposit != index) {
-                if moves(&pending) {
+                if pending.iter().any(|(_, s)| !matches!(s.kind, SampleKind::Still)) {
                     errors.note(line, Severity::Error, "Unexpected motion within a stroke");
                 }
                 pending.clear();
@@ -142,7 +133,6 @@ impl Stage for Audit {
             let observed = ObservedGap {
                 body,
                 printed,
-                choices,
                 k,
                 start,
                 line,
@@ -152,16 +142,11 @@ impl Stage for Audit {
                     (1..=t.moves.len()).contains(&legs).then_some(legs)
                 }),
             };
-            if self.native {
-                self.check_native_gap(&observed, t, choice, &mut areas, &mut audit, &mut errors)?;
-            } else {
-                self.check_gap(observed, t, choice, &mut audit, &mut errors);
-            }
+            self.check_gap(&observed, t, choice, &mut areas, &mut audit, &mut errors)?;
             pending.clear();
         }
-        if pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
+        if pending.iter().any(|(_, s)| !matches!(s.kind, SampleKind::Still))
             || audit.gaps != gaps.len()
-            || audit.gaps != routes.len()
             || count != plan.deposits.len()
         {
             errors.note(line, Severity::Error, "Incomplete travel audit");
@@ -177,7 +162,6 @@ impl Stage for Audit {
 struct Printed<'a> {
     plan: &'a DepositPlan,
     gaps: &'a [Gap],
-    /// Empty if the plan is not Studio's.
     starts: &'a [(Start, Role)],
 }
 
@@ -215,163 +199,13 @@ impl Printed<'_> {
     }
 }
 
-/// Rebuild the eligible stroke from deposits, independently of the
-/// planner's wipe path. A small end-to-start distance alone never makes
-/// a stroke a loop. Opening a seam can only skip within the start cap.
-struct Stroke<'a> {
-    moves: &'a [crate::Move],
-    origin: crate::Position,
-    forward: bool,
-    /// Reverse legs before the last row, derived from prior direct moves.
-    links: Vec<[crate::Position; 2]>,
-}
-impl<'a> Stroke<'a> {
-    fn before(
-        plan: &'a DepositPlan,
-        k: usize,
-        choices: &[RetractionDecision],
-        count: usize,
-    ) -> Option<Self> {
-        let gap = plan.gaps.get(k)?;
-        let end = gap.before_deposit;
-        let (first, start) = if k == 0 {
-            (0, plan.start?)
-        } else {
-            let prev = plan.gaps.get(k - 1)?;
-            (prev.before_deposit, prev.to)
-        };
-        let loop_start = plan.loop_ending_at(end);
-        let begin = first
-            .max(loop_start.unwrap_or(first))
-            .max(plan.extrusion_before(end)?);
-        let origin = if begin == first {
-            start
-        } else {
-            plan.deposits.get(begin - 1)?.to
-        };
-        let moves = plan.deposits.get(begin..end)?;
-        let head = moves.first()?;
-        let delta2 = (0..2)
-            .map(|i| i128::from(origin[i] - gap.from[i]).pow(2))
-            .sum::<i128>();
-        let forward = loop_start == Some(first)
-            && begin == first
-            && (head.kind.is_wall() || head.kind == crate::MoveKind::Line(crate::Fill::Gap))
-            && origin[2] == gap.from[2]
-            && head.to != gap.from
-            && delta2 * 4 < i128::from(head.width_um).pow(2);
-        let mut links = Vec::new();
-        if count > moves.len() {
-            let start = plan.top_pass_before(end)?;
-            if head.kind != crate::MoveKind::Line(crate::Fill::Top)
-                || moves.len() != 1
-                || begin != first
-                || forward
-            {
-                return None;
-            }
-            // Verify each earlier row individually. An interrupted or
-            // unsupported transition ends the permissible history.
-            for offset in 1..=count / 2 {
-                let row = first.checked_sub(offset)?;
-                let k = k.checked_sub(offset)?;
-                let prior = plan.deposits.get(row)?;
-                let link = plan.gaps.get(k)?;
-                let entry = if row == 0 {
-                    plan.start?
-                } else {
-                    plan.gaps
-                        .get(k.checked_sub(1)?)
-                        .filter(|g| g.before_deposit == row)?
-                        .to
-                };
-                if row < start
-                    || link.before_deposit != row + 1
-                    || link.from != prior.to
-                    || choices.get(k) != Some(&RetractionDecision::Direct)
-                    || (prior.kind, prior.object, prior.layer, prior.width_um)
-                        != (head.kind, head.object, head.layer, head.width_um)
-                    || !crate::transfer::covered_top_link(
-                        entry,
-                        link,
-                        plan.deposits.get(row + 1)?.to,
-                        head.width_um,
-                    )
-                {
-                    return None;
-                }
-                links.push([link.to, link.from]);
-                if links.len() + 1 == count {
-                    break;
-                }
-                links.push([prior.to, entry]);
-            }
-        }
-        Some(Self {
-            moves,
-            origin,
-            forward,
-            links,
-        })
-    }
-    fn contains(&self, leg: usize, from: crate::Position, to: crate::Position) -> bool {
-        if leg >= self.moves.len() {
-            return self
-                .links
-                .get(leg - self.moves.len())
-                .is_some_and(|&[start, end]| Self::follows(start, end, from, to));
-        }
-        let last = self.moves.last().unwrap();
-        let j = if self.forward {
-            leg
-        } else {
-            self.moves.len() - 1 - leg
-        };
-        let m = self.moves[j];
-        let prior = if j == 0 {
-            self.origin
-        } else {
-            self.moves[j - 1].to
-        };
-        let (start, end) = if self.forward {
-            (if leg == 0 { last.to } else { prior }, m.to)
-        } else {
-            (m.to, prior)
-        };
-        (m.kind, m.layer, m.object) == (last.kind, last.layer, last.object)
-            && Self::follows(start, end, from, to)
-    }
-
-    fn follows(
-        start: crate::Position,
-        end: crate::Position,
-        from: crate::Position,
-        to: crate::Position,
-    ) -> bool {
-        let original = xy_um(from, end);
-        let len = xy_um(from, to);
-        if start != from
-            || len == 0.
-            || original == 0.
-            || len > original + 1.
-            || from[2] != to[2]
-            || from[2] != end[2]
-        {
-            return false;
-        }
-        (0..2).all(|a| {
-            ((to[a] - from[a]) as f64 - (end[a] - from[a]) as f64 * len / original).abs() <= 1.
-        })
-    }
-}
-
 /// Rounding of the filament on each line, in nanometres.
 const E_STEP_NM: i64 = 10;
 
 impl Audit {
     /// Whatever the policy, the nozzle leaves without pressure and at the planned height,
     /// wipes over what it has just printed, and gets back all of its filament.
-    fn check_native_gap(
+    fn check_gap(
         &self,
         observed: &ObservedGap<'_>,
         t: &crate::Transfer,
@@ -643,7 +477,9 @@ impl Audit {
         let (Some([low, high]), Some(last), Some(start)) =
             (self.departure, printed.plan.deposits.last(), start)
         else {
-            if lines.next().is_some() || self.departure.is_some() {
+            // A plate without objects has no way to its last path either.
+            let expected = self.departure.is_some() && !printed.plan.deposits.is_empty();
+            if lines.next().is_some() || expected {
                 error(first, "Unexpected departure");
             }
             return;
@@ -868,202 +704,12 @@ fn distance_um(p: crate::Position, [a, b]: [crate::Position; 2]) -> f64 {
 struct ObservedGap<'a> {
     body: &'a Body,
     printed: Printed<'a>,
-    choices: &'a [RetractionDecision],
     k: usize,
     start: [i64; 3],
     line: usize,
     motion: &'a [(usize, Sample)],
     /// After how many legs the nozzle is above another object.
     arrival: Option<usize>,
-}
-impl Audit {
-    fn check_gap(
-        &self,
-        observed: ObservedGap<'_>,
-        t: &crate::Transfer,
-        choice: RetractionDecision,
-        audit: &mut TransferAudit,
-        errors: &mut Checks,
-    ) {
-        let ObservedGap {
-            printed: Printed { plan, gaps, .. },
-            choices,
-            k,
-            start,
-            line,
-            motion,
-            ..
-        } = observed;
-        let gap = &gaps[k];
-        let d = xy_um(gap.from, gap.to);
-        let changed = gap.from[2] != gap.to[2];
-        let required = (changed && self.retract.on_layer_change)
-            || (d > 0. && d >= f64::from(self.retract.min_travel_um));
-        let retract = choice == RetractionDecision::Retract;
-        let fill_pair = || {
-            let i = gap.before_deposit;
-            let a = plan.deposits.get(i.checked_sub(1)?)?;
-            let b = plan.deposits.get(i)?;
-            (a.kind.is_fill() && b.kind.is_fill() && (a.object, a.layer) == (b.object, b.layer))
-                .then_some((a.object, a.layer))
-        };
-        let linked = plan.connects_top_rows(gap);
-        if t.gap != *gap
-            || gap.top_link != linked
-            || (linked && gap.fill_pair != fill_pair())
-            || linked != t.is_top_link()
-            || (choice == RetractionDecision::TopLink) != (required && linked)
-            || (choice != RetractionDecision::Direct) != required
-            || (choice == RetractionDecision::Infill
-                && (changed || gap.fill_pair.is_none() || gap.fill_pair != fill_pair()))
-        {
-            errors.note(
-                line,
-                Severity::Error,
-                "Invalid retraction decision for original gap",
-            );
-        }
-        let budget = if retract {
-            i64::from(self.retract.distance_um) * 1000
-        } else {
-            0
-        };
-        let mut remaining = budget;
-        let mut primed = false;
-        let mut legs = 0;
-        let mut peak = gap.from[2];
-        let mut from = gap.from;
-        let mut departure = from;
-        let mut wiped = 0.;
-        let stroke = (t.wipe_count > 0)
-            .then(|| Stroke::before(plan, k, choices, t.wipe_count))
-            .flatten();
-        let mut pre = 0;
-        for &(line, item) in motion {
-            let (Some(e), Some(f)) = (item.delta_nm, item.feed_milli) else {
-                errors.note(line, Severity::Error, "Incomplete transfer sample");
-                continue;
-            };
-            let rate = f as f64 / 60000.;
-            if primed || f <= 0 {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Motion after prime or invalid transfer feed",
-                );
-            }
-            if matches!(item.kind, SampleKind::Filament) {
-                if f != self.filament_mm_s(e) * 60000 || !retract || e == 0 {
-                    errors.note(
-                        line,
-                        Severity::Error,
-                        "Invalid stationary retraction feed or amount",
-                    );
-                }
-                if e > 0 {
-                    if remaining != 0 || e != budget || legs != t.moves.len() {
-                        errors.note(line, Severity::Error, "Wrong prime amount or position");
-                    }
-                    primed = true;
-                } else {
-                    if legs == 0 && t.wipe_count > 0 {
-                        pre -= e;
-                    } else if legs != t.wipe_count {
-                        errors.note(line, Severity::Error, "Retraction outside the wipe boundary");
-                    }
-                    remaining += e;
-                }
-                continue;
-            }
-            let Some(to) = t.points.get(legs).copied() else {
-                errors.note(line, Severity::Error, "Extra transfer leg");
-                continue;
-            };
-            let expected = std::array::from_fn(|j| start[j] + (to[j] - gap.from[j]) * 1000);
-            if item.xyz_nm != Some(expected) {
-                errors.note(line, Severity::Error, "Transfer leaves planned route");
-            }
-            if legs < t.wipe_count {
-                let len = xy_um(from, to);
-                wiped += len;
-                remaining += e;
-                let valid = self.wipe.is_some_and(|w| {
-                    let fraction = (wiped / f64::from(w.distance_um)).min(1.);
-                    let available = budget - pre;
-                    let expected = (available as f64 * 0.95 * fraction).min((available - 1000) as f64);
-                    wiped <= f64::from(w.distance_um) + 1.
-                        && ((available - remaining) as f64 - expected).abs() <= 500.0001
-                });
-                if !valid
-                    || !stroke.as_ref().is_some_and(|s| s.contains(legs, from, to))
-                    || e > 0
-                    || !retract
-                    || rate * e.unsigned_abs() as f64
-                        > f64::from(self.retract.speed_mm_s) * len * 1000. + 1e-5
-                {
-                    errors.note(
-                        line,
-                        Severity::Error,
-                        "Invalid wipe trajectory, distance or E velocity",
-                    );
-                }
-                departure = to;
-            } else if e != 0 || remaining != 0 {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Incomplete retraction or E during lifted travel",
-                );
-            }
-            peak = peak.max(to[2]);
-            legs += 1;
-            from = to;
-        }
-        if from != gap.to || legs != t.moves.len() || retract != primed || remaining != 0 {
-            errors.note(line, Severity::Error, "Unbalanced transfer or missing endpoint");
-        }
-        if t.wipe_count > 0 {
-            audit.wipes += 1;
-            audit.loop_wipes += usize::from(stroke.is_some_and(|s| s.forward));
-            if self
-                .wipe
-                .is_none_or(|w| pre != budget / 1000 * i64::from(w.before_percent) / 100 * 1000)
-            {
-                errors.note(line, Severity::Error, "Wrong pre-wipe amount");
-            }
-        }
-        let z = departure[2];
-        let lift = retract
-            && departure[..2] != gap.to[..2]
-            && self.hop.lifts_at(z);
-        let expected = (z + if lift { i64::from(self.hop.height_um) } else { 0 }).max(gap.to[2]);
-        if peak != expected || (t.kind == LiftKind::Direct) != (peak == z.max(gap.to[2])) {
-            errors.note(
-                line,
-                Severity::Error,
-                "Transfer clearance differs from configured lift",
-            );
-        }
-        if t.kind != LiftKind::Direct {
-            // A vertical lift is the safe fallback if a spiral leaves the bed.
-            let permitted = match self.hop.strategy {
-                HopStrategy::Normal => t.kind == LiftKind::Normal,
-                HopStrategy::Slope => t.kind == LiftKind::Slope,
-                HopStrategy::Spiral => matches!(t.kind, LiftKind::Spiral | LiftKind::Normal),
-                HopStrategy::Auto => !changed || t.kind != LiftKind::Slope,
-            };
-            if !permitted {
-                errors.note(line, Severity::Error, "Lift differs from configured strategy");
-            }
-        }
-        audit.pairs += usize::from(retract);
-        match t.kind {
-            LiftKind::Direct => {}
-            LiftKind::Normal => audit.normal += 1,
-            LiftKind::Slope => audit.slopes += 1,
-            LiftKind::Spiral => audit.spirals += 1,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1098,9 +744,8 @@ mod tests {
         assert!(!fills(&[]) && !fills(&[gap(2, 2000)]) && !fills(&[planned, planned]));
         assert!(!fills(&[planned, gap(2, 2000)]) && !fills(&[gap(2, 2001), planned]));
         assert!(!fills(&[gap(3, 3000)]) && !fills(&[gap(3, 3000), planned]));
-        // Nor is there one within a path, or at all if the plan is not Studio's.
+        // Nor is there one within a path.
         assert!(!fills(&[gap(1, 1000), planned]));
-        assert!(!Printed { plan: &plan, gaps: &[gap(2, 2000), planned], starts: &[] }.fills_gaps());
     }
 
     /// Studio wipes on along a loop from its first point, also when it jumps on its way there.

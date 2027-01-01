@@ -1,8 +1,8 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
 use super::super::{
-    Previous, detail, digest, need_studio, obstacle_text, output, producer, result_digest, result_rows,
-    run_of, setting_name, setting_sources, stage_detail, views,
+    Previous, detail, digest, output, producer, result_digest, result_rows, run_of, setting_name, setting_sources,
+    stage_detail, views,
 };
 use super::*;
 use profiles::{OptionKey, PrintOptions};
@@ -96,7 +96,7 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     }
 }
 
-const NUMBERS: [(OptionKey, &[f32]); 30] = {
+const NUMBERS: [(OptionKey, &[f32]); 29] = {
     use OptionKey::*;
     [
         (Walls, &[0., 1., 2., 3.]),
@@ -105,7 +105,6 @@ const NUMBERS: [(OptionKey, &[f32]); 30] = {
         (Infill, &[0., 15., 40., 100.]),
         (SparsePattern, &[0., 1., 2.]),
         (InfillDirection, &[0., 45.]),
-        (InfillConnectionLength, &[-1., 0., 5.]),
         (MonotonicTop, &[0., 1., 2.]),
         (MonotonicBottom, &[0., 1.]),
         (MonotonicSubTop, &[0., 1.]),
@@ -127,40 +126,33 @@ const NUMBERS: [(OptionKey, &[f32]); 30] = {
         (ThickBridges, &[0., 1.]),
         (AutoBrim, &[0., 1.]),
         (GapSpeed, &[0., 250.]),
-        (WallSeam, &[0., 1., 2., 3., 4.]),
+        (WallSeam, &[0., 1., 2., 3.]),
         (SeamsAvoidOverhangs, &[0., 1.]),
     ]
 };
 
 /// Settings that are not numbers, each with one of its values.
-const SWITCHES: [fn(&mut PrintOptions, usize); 14] = {
+const SWITCHES: [fn(&mut PrintOptions, usize); 7] = {
     use slicer::*;
     [
-        |o, n| o.planning.routing = [Routing::Studio, Routing::Shorter, Routing::Scanlines][n % 3],
         |o, n| o.planning.sequence = [Sequence::ByLayer, Sequence::ByObject][n % 2],
-        |o, n| o.planning.travel = [Travel::Direct, Travel::Lift][n % 2],
-        |o, n| o.planning.bead_shape = [BeadShape::Rounded, BeadShape::Rectangular][n % 2],
         |o, n| {
             use VerticalShell::*;
             o.planning.vertical_shell = [Enabled, Partial, Disabled][n % 3];
         },
         |o, n| o.planning.detect_narrow_internal_solid_infill = n % 2 > 0,
         |o, n| o.planning.detect_floating_vertical_shell = n % 2 > 0,
-        |o, n| o.planning.bridges.enabled = n % 2 > 0,
-        |o, n| o.planning.surfaces = [None, prints::x1_carbon().surfaces][n % 2],
-        |o, n| o.planning.classic = [None, prints::x1_carbon().classic][n % 2],
         |o, n| o.planning.reduce_infill_retraction = n % 2 > 0,
         |o, n| o.planning.wipe.enabled = n % 2 > 0,
         |o, n| {
             use HopStrategy::*;
             o.planning.hop.strategy = [Auto, Slope, Spiral, Normal][n % 4];
         },
-        |o, n| o.planning.support_check = [None, Some(Default::default())][n % 2],
     ]
 };
 
 /// Settings of one object only.
-const LOCAL: [fn(&mut Overrides, usize); 13] = {
+const LOCAL: [fn(&mut Overrides, usize); 12] = {
     use slicer::*;
     [
         |o, n| o.walls = [None, Some(0), Some(1), Some(3)][n % 4],
@@ -171,7 +163,6 @@ const LOCAL: [fn(&mut Overrides, usize); 13] = {
         |o, n| o.detect_narrow_internal_solid_infill = [None, Some(false), Some(true)][n % 3],
         |o, n| o.top_pattern = [None, Some(TopPattern::Rectilinear), Some(TopPattern::Monotonic)][n % 3],
         |o, n| o.monotonic_bottom = [None, Some(false), Some(true)][n % 3],
-        |o, n| o.infill_connections = [None, Some(InfillConnections::Separate)][n % 2],
         |o, n| o.seam = [None, Some(Seam::Rear), Some(Seam::Nearest), Some(Seam::Random)][n % 4],
         |o, n| o.seam_placement_away_from_overhangs = [None, Some(false), Some(true)][n % 3],
         |o, n| o.thick_bridges = [None, Some(true)][n % 2],
@@ -194,7 +185,7 @@ fn walk(base: PrintOptions, steps: usize) {
     inspect(&before, &before, "nothing changed");
     let (mut o, mut local) = (base, Local::new());
     for step in 0..steps {
-        // Start again at times, or hardly any plate would use Studio's algorithms.
+        // Start again at times, or the options would stay far from any profile.
         if step % 8 == 0 {
             (o, local) = (base, Local::new());
         }
@@ -267,101 +258,11 @@ fn a_change_with_studio_names_the_edited_setting() {
         (WallSeam, 3., Feature::Walls, "Wall seam"),
     ] {
         let now = after(&[(key, value)]);
-        assert!(now.plan.studio.is_some());
         assert_eq!(reasons(&now, f), [reason], "{key:?}");
     }
     let now = after(&[(InfillDirection, 45.), (SparseWidth, 0.6), (FanMax, 50.)]);
     assert_eq!(reasons(&now, Feature::Infill), ["Sparse width, Infill direction"]);
-    let now = after(&[(InfillConnectionLength, 0.)]);
-    assert!(now.plan.studio.is_none());
-    assert_eq!(reasons(&now, Feature::Infill), ["Max infill turn, Studio's path order (Max infill turn is not Auto)"]);
-    let contours = after(&[(LayerHeight, 0.16), (InfillConnectionLength, 0.)]);
-    assert_eq!(reasons(&contours, Feature::Contours), ["Layer height"]);
-    let obstacle = now.plan.obstacle.unwrap();
-    let mut plate = plate;
-    assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto");
-    plate.duplicate(obstacle.object).unwrap();
-    assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto (bench)");
-}
-
-/// Next to the obstacle, the panel names each setting that has no effect because of it.
-#[test]
-fn a_preview_names_the_settings_that_need_studio() {
-    let (engine, mut plate, mut o) = (slicer::Slicer::default(), bench(), standard());
-    let second = plate.duplicate(plate.objects()[0].id).unwrap();
-    o.planning.seam = slicer::Seam::Front;
-    let names = |o: &PrintOptions, local: &Local| {
-        let r = slice(&engine, &plate, o, local);
-        assert!(r.plan.obstacle.is_some());
-        need_studio(&r)
-    };
-    let usual = ["Automatic brim", "Smooth changes of wall speeds"];
-    assert_eq!(names(&o, &Local::new()), usual);
-    o.planning.raft_gap_nm = 100_000;
-    o.planning.job.fan.full_layer = 4;
-    o.planning.job.fan.overhang =
-        Some(slicer::OverhangFan { degree: Some(2), percent: 90, lead_ms: 500 });
-    let all = [
-        "Automatic brim",
-        "Gap to a raft",
-        "Fan 90% for overhangs from 25%, 0.5 s early",
-        "Full fan from layer 4",
-        "Smooth changes of wall speeds",
-    ];
-    assert_eq!(names(&o, &Local::new()), all);
-    // Also what only one of the objects asks for.
-    let turned = Overrides { infill_degrees: Some(45), ..Overrides::default() };
-    assert_eq!(names(&o, &[(second, turned)].into()).len(), all.len() + 1);
-}
-
-/// A round post that leans, so that only a part of each wall overhangs.
-fn leaning_post() -> Plate {
-    let corner = |i: usize, z: f32| {
-        let (y, x) = (std::f32::consts::TAU * (i % 90) as f32 / 90.).sin_cos();
-        [8. * x + z, 8. * y, z]
-    };
-    let mut post = mesh::Mesh::new();
-    for i in 0..90 {
-        let [a, b, c, d] = [corner(i, 0.), corner(i + 1, 0.), corner(i + 1, 3.), corner(i, 3.)];
-        post.push_triangle(a, b, c);
-        post.push_triangle(a, c, d);
-        post.push_triangle([0.; 3], b, a);
-        post.push_triangle([3., 0., 3.], d, c);
-    }
-    let mut plate = Plate::new([256.; 2]);
-    plate.add("leaning post", post).unwrap();
-    plate
-}
-
-/// Our older algorithms have some stages only if they detect overhangs.
-#[test]
-fn a_change_without_studio_names_the_detection_of_overhangs() {
-    let (engine, plate) = (slicer::Slicer::default(), leaning_post());
-    let registry = profiles::Registry::native();
-    let job = registry.initial_job();
-    let profile = registry.resolve(&job).unwrap();
-    let [detecting, ignoring] = [1., 0.].map(|value| {
-        let mut o = standard();
-        o.planning.seam = slicer::Seam::Front;
-        OptionKey::OverhangWalls.set(&mut o, value);
-        slice(&engine, &plate, &o, &Local::new())
-    });
-    for (before, now) in [(&detecting, &ignoring), (&ignoring, &detecting)] {
-        let previous = Previous::capture(Some(before), now);
-        let branch = &now.plan.branches[0];
-        assert!(!branch.is_native());
-        let walls = |id| {
-            let (old, reason) = previous.compare(now, branch, Feature::Walls, id).unwrap();
-            (old != output(now, branch, Feature::Walls, id).unwrap().0).then_some(reason)
-        };
-        let reasons: Vec<_> = (0..now.layers.len()).map(LayerId).filter_map(walls).collect();
-        assert!(!reasons.is_empty());
-        assert!(reasons.iter().all(|reason| reason == "Detect overhang walls"), "{reasons:?}");
-        for card in [Geometry(Feature::Walls), WallBands, Islands] {
-            let sources = setting_sources(card, branch, 5, &job, &profile, now);
-            assert!(sources.iter().any(|line| line.starts_with("Detect overhang walls")), "{sources:?}");
-        }
-    }
+    assert_eq!(reasons(&after(&[(LayerHeight, 0.16)]), Feature::Contours), ["Layer height"]);
 }
 
 #[test]
@@ -476,12 +377,10 @@ fn a_changed_result_has_the_edited_setting_as_its_reason() {
     // Slow layers have a fan speed of their own.
     base.planning.job.fan = slicer::FanSettings { min_percent: 30, threshold_ms: 1, ..Default::default() };
     let before = slice(&engine, &plate, &base, &Local::new());
-    assert!(before.plan.studio.is_some());
     for (name, edit, stage) in edits {
         let mut o = base;
         edit(&mut o);
         let now = slice(&engine, &plate, &o, &Local::new());
-        assert!(now.plan.studio.is_some(), "{name}");
         let previous = Previous::capture(Some(&before), &now);
         let mut changed = BTreeSet::new();
         for b in &now.plan.branches {
@@ -511,7 +410,7 @@ fn switches_have_a_value_and_a_source() {
     let lines = |key, job: &_| setting_sources(key, b, 1, job, &profile, &r);
     let process = &job.process.name;
     let order = lines(StudioOrder, &job);
-    assert!(order.contains(&format!("Loop direction original · {process}")), "{order:?}");
+    assert!(order.contains(&format!("Loop direction counterclockwise · {process}")), "{order:?}");
     let groups = b.studio_stages.iter().position(|stage| stage.name == "Fill groups").unwrap();
     let fills = lines(Studio(groups), &job);
     assert!(fills.contains(&format!("Narrow fill on · {process}")), "{fills:?}");
@@ -550,7 +449,7 @@ fn on_plate<'a>(
     previous: &'a Previous,
     b: &'a Branch,
 ) -> impl Iterator<Item = (&'a StageView, LayerId, Option<(Fingerprint, Option<String>)>)> {
-    let stages = now.plan.studio.as_ref().unwrap().of(b.id).unwrap().all();
+    let stages = now.plan.studio.of(b.id).unwrap().all();
     let layers = layers_of(now, b);
     let all = stages.into_iter().flat_map(move |view| (0..layers).map(move |i| (view, LayerId(i))));
     all.map(move |(view, id)| {
@@ -562,7 +461,7 @@ fn on_plate<'a>(
 
 /// What a stage of the plate gave for an object.
 fn gave(r: &Report, b: &Branch, name: &str, id: LayerId) -> Fingerprint {
-    let stages = r.plan.studio.as_ref().unwrap().of(b.id).unwrap().all();
+    let stages = r.plan.studio.of(b.id).unwrap().all();
     result_digest(r, stages.into_iter().find(|view| view.name == name).unwrap(), id)
 }
 
@@ -633,7 +532,7 @@ fn every_object_tells_that_the_print_sequence_changed() {
             assert!(changed.contains("Print order") && changed.contains("Layer G-code"), "{changed:?}");
             assert!(!changed.contains("Brims"), "The brims are the same");
             // Above the object there are only the layers of others, which it had nothing to do with.
-            for view in now.plan.studio.as_ref().unwrap().of(b.id).unwrap().all() {
+            for view in now.plan.studio.of(b.id).unwrap().all() {
                 let mut above = (layers_of(now, b)..now.layers.len()).map(LayerId);
                 let told = |id| view.object().is_none() && previous.compare_result(now, b, view, id).is_some();
                 assert!(!above.any(told), "{}", view.name);
@@ -722,27 +621,15 @@ fn a_card_tells_when_an_edit_takes_the_result_of_a_layer_away() {
     }
 }
 
-/// Which prints have a stage.
-#[derive(Clone, Copy, PartialEq)]
-enum In {
-    Any,
-    /// Those with Studio's algorithms.
-    Studio,
-    /// Those that they do not cover.
-    Ours,
-}
-
 /// Stages without a card, each with the reason. A stage that is new has to get one or the other.
-const WITHOUT_CARD: [(&str, In, &str); 9] = [
-    ("Island rings", In::Any, "The islands as rings, which Regions and Footprint show in whole micrometres"),
-    ("Islands", In::Any, "The outlines after Bottom repair, which Regions shows"),
-    ("Leveling area", In::Any, "Print facts shows it"),
-    ("Outline for the print head", In::Any, "Validation says which objects the head or the rods could hit"),
-    ("Speed", In::Studio, "The one after the slowdown. Slowdown shows the motion with it"),
-    ("Peaks", In::Studio, "Motion and the colours of the paths show them"),
-    ("Body replay", In::Any, "The arcs of the listing as short lines, which the checks of the listing read"),
-    ("Brims", In::Ours, "Only Studio's order prints them"),
-    ("Sparse contact before rims", In::Ours, "Bridge rim shows what it leaves of them"),
+const WITHOUT_CARD: [(&str, &str); 7] = [
+    ("Island rings", "The islands as rings, which Regions and Footprint show in whole micrometres"),
+    ("Islands", "The outlines after Bottom repair, which Regions shows"),
+    ("Leveling area", "Print facts shows it"),
+    ("Outline for the print head", "Validation says which objects the head or the rods could hit"),
+    ("Speed", "The one after the slowdown. Motion shows what it makes of it"),
+    ("Peaks", "Motion and the colours of the paths show them"),
+    ("Body replay", "The arcs of the listing as short lines, which the checks of the listing read"),
 ];
 
 /// An X1 Carbon print with everything that can follow it.
@@ -777,18 +664,14 @@ fn hidden(r: &Report) -> Vec<&'static str> {
 
 /// Those of them that are not on the list.
 pub fn unexplained(r: &Report) -> Vec<&'static str> {
-    let here = if r.plan.studio.is_some() { In::Studio } else { In::Ours };
-    let has_reason = |name: &&str| {
-        WITHOUT_CARD.iter().any(|(other, stands, _)| other == name && [In::Any, here].contains(stands))
-    };
-    hidden(r).into_iter().filter(|name| !has_reason(name)).collect()
+    hidden(r).into_iter().filter(|name| WITHOUT_CARD.iter().all(|(other, _)| other != name)).collect()
 }
 
 #[test]
 fn every_stage_of_an_x1_carbon_print_has_a_card() {
     use OptionKey::*;
-    // Options turn stages on and off. Studio's algorithms do not cover the last ones.
-    let edits: [&[(OptionKey, f32)]; 14] = [
+    // Options turn stages on and off.
+    let edits: [&[(OptionKey, f32)]; 11] = [
         &[],
         &[(ElephantFoot, 0.)],
         &[(Infill, 0.)],
@@ -800,9 +683,6 @@ fn every_stage_of_an_x1_carbon_print_has_a_card() {
         &[(Walls, 0.)],
         &[(SliceClosingRadius, 0.)],
         &[(WallResolution, 0.), (Infill, 0.)],
-        &[(InfillConnectionLength, 5.), (TopLayers, 0.)],
-        &[(WallSeam, 4.)],
-        &[(WallSeam, 4.), (ElephantFoot, 0.)],
     ];
     let engine = slicer::Slicer::default();
     let by_layer = (prints::plate_with_several(), slicer::Sequence::ByLayer);
@@ -815,18 +695,12 @@ fn every_stage_of_an_x1_carbon_print_has_a_card() {
         edit.iter().for_each(|&(key, value)| key.set(&mut o, value));
         let r = printed(&engine, plate, &o);
         assert_eq!(unexplained(&r), [""; 0], "{edit:?}, {sequence:?}");
-        let (studio, hidden) = (r.plan.studio.is_some(), hidden(&r));
+        let hidden = hidden(&r);
         // Only one of the two speeds may hide.
-        let speeds = hidden.iter().filter(|name| **name == "Speed").count();
-        assert_eq!(speeds, usize::from(studio), "{edit:?}, {sequence:?}");
-        used.extend(hidden.into_iter().map(|name| (name, studio)));
+        assert_eq!(hidden.iter().filter(|name| **name == "Speed").count(), 1, "{edit:?}, {sequence:?}");
+        used.extend(hidden);
     }
-    let mut listed = BTreeSet::new();
-    for (name, stands, _) in WITHOUT_CARD {
-        listed.extend((stands != In::Ours).then_some((name, true)));
-        listed.extend((stands != In::Studio).then_some((name, false)));
-    }
-    assert_eq!(used, listed);
+    assert_eq!(used, WITHOUT_CARD.iter().map(|&(name, _)| name).collect());
 }
 
 /// Cards that hide the paths behind the result of their stage have something to draw there.

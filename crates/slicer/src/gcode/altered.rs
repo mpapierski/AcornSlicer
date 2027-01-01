@@ -1,6 +1,5 @@
 //! Listings in Studio's order with one fault, which the checks have to find.
 use super::*;
-use crate::fitted::Fits;
 use crate::native::Strand;
 use crate::replay::Severity;
 use crate::{Plan, RetractionDecision, Slicer};
@@ -245,10 +244,35 @@ fn the_checks_find_one_wrong_line() {
     });
 }
 
-/// Each of the printer's own lines has to be there, at its place in the listing, whatever the order
-/// of the paths.
+/// The progress, the limits of the machine, and the first way to the part.
 #[test]
-fn the_checks_demand_the_printers_own_lines_in_any_order() {
+fn the_checks_find_wrong_commands_around_the_paths() {
+    let print = Print::new();
+    let good = lines(&print.get(&print.plan().gcode));
+    for (before, after, reason) in [
+        ("M73 P0 R", "M73 P9 R", "X1C progress"),
+        ("M73 P100 R0", "M73 P100 R1", "X1C progress"),
+        ("M203 X500", "M203 X900", "preamble"),
+        ("M204 P20000 R5000", "M204 P20000 R9000", "preamble"),
+        ("M205 X9.00", "M205 X9.99", "preamble"),
+        ("M204 S6000", "M204 S9000", "approach acceleration"),
+        ("M204 S500", "M204 S600", "planned move"),
+        ("M204 S10000", "M204 S90000", "machine maximum"),
+        ("M204 S5000", "M204 P5000", "misplaced"),
+        ("G1 Z.4 ", "G1 Z.2 ", "Approach axes"),
+    ] {
+        let mut lines = good.clone();
+        let line = lines.iter_mut().find(|line| line.text.starts_with(before)).expect(before);
+        line.text = line.text.replacen(before, after, 1);
+        let errors = print.altered(&lines);
+        assert!(errors.iter().any(|e| e.contains(reason)), "{before} {errors:?}");
+        assert!(reason != "planned move" || errors.len() == 1, "{errors:?}");
+    }
+}
+
+/// Each of the printer's own lines has to be there, at its place in the listing.
+#[test]
+fn the_checks_demand_the_printers_own_lines() {
     const MISSING: &str = "Missing lines around the layers";
     const UNEXPECTED: &str = "Unexpected line around the layers";
     let mut plate = mesh::Plate::new([256.; 2]);
@@ -256,68 +280,46 @@ fn the_checks_demand_the_printers_own_lines_in_any_order() {
         let id = plate.add("block", mesh::Mesh::cuboid([0.; 3], [10., 10., 0.6])).unwrap();
         plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
     }
-    for studio in [true, false] {
-        let mut print = Print::of(plate.clone(), false);
-        if !studio {
-            // Each object has its own second layer then.
-            print.edit = |p| {
-                p.routing = crate::Routing::Shorter;
-                p.sequence = crate::Sequence::ByObject;
-            };
-        }
-        assert_eq!(print.plan().written.is_some(), studio);
-        let good = lines(&print.get(&print.plan().gcode));
-        assert_eq!(print.altered(&good), [""; 0]);
-        let own = |line: &Line| matches!(line.class, Class::Frame(Frame::Fixed | Frame::Filament));
-        let own: Vec<_> = (0..good.len()).filter(|&i| own(&good[i])).collect();
-        assert_eq!(own.len(), if studio { 11 + 6 } else { 11 + 2 * 8 });
+    let print = Print::of(plate, false);
+    let good = lines(&print.get(&print.plan().gcode));
+    assert_eq!(print.altered(&good), [""; 0]);
+    let own = |line: &Line| line.class == Class::Frame(Frame::Fixed);
+    let own: Vec<_> = (0..good.len()).filter(|&i| own(&good[i])).collect();
+    assert_eq!(own.len(), 11 + 6);
 
-        // A listing in our older order takes seconds to check. A few are enough there, because
-        // the lines and the check are the same.
-        for &i in own.iter().step_by(if studio { 1 } else { 9 }) {
-            let mut lines = good.clone();
-            lines.remove(i);
-            let errors = print.altered(&lines);
-            assert!(errors.iter().any(|e| e == MISSING), "{} {errors:?}", good[i].text);
-        }
-        let check = |what: &str, change: &dyn Fn(&mut Vec<Line>)| {
-            let mut lines = good.clone();
-            change(&mut lines);
-            let errors = print.altered(&lines);
-            assert!(errors.iter().any(|e| e == UNEXPECTED), "{what} {errors:?}");
-        };
-        // The one of the last object.
-        let find = |start: &str| good.iter().rposition(|line| line.text.starts_with(start)).unwrap();
-        let line = |lines: &mut Vec<Line>, from: usize, to: usize| {
-            let line = lines.remove(from);
-            lines.insert(if to > from { to - 1 } else { to }, line);
-        };
-        let after_a_move = |i: usize| i + good[i..].iter().position(|line| line.moves > 0).unwrap() + 1;
-        let last_move = |i: usize| good[..i].iter().rposition(|line| line.moves > 0).unwrap();
-        for (what, start) in [("The detector", "M981 S1"), ("The recovery", "; open"), ("The scan", "M976")] {
-            let i = find(start);
-            check(what, &|lines| line(lines, i, after_a_move(i)));
-        }
-        let (open, close) = (find("; open powerlost"), find("; close powerlost"));
-        let layer = good[..open].iter().rposition(|line| line.text.starts_with("; layer ")).unwrap();
-        check("The recovery before its layer", &|lines| line(lines, open, layer));
-        check("The end of the recovery before the last path", &|lines| line(lines, close, last_move(close)));
-        if studio {
-            for start in ["M981 S0", "; MACHINE_END"] {
-                let i = find(start);
-                check("The end before the last path", &|lines| line(lines, i, last_move(i)));
-            }
-            check("Another line", &|lines| lines[find("M981 S1")].text = "M981 S0 P20000".into());
-        } else {
-            let first = good.iter().position(|line| line.text.starts_with("; close powerlost")).unwrap();
-            assert!(first < open);
-            check("The end of the recovery after the next object", &|lines| {
-                line(lines, first, after_a_move(first));
-            });
-            let pull = own.iter().find(|&&i| good[i].text == "G1 E-0.800 F1800").unwrap();
-            check("More filament", &|lines| lines[*pull].text = "G1 E-0.900 F1800".into());
-        }
+    for &i in &own {
+        let mut lines = good.clone();
+        lines.remove(i);
+        let errors = print.altered(&lines);
+        assert!(errors.iter().any(|e| e == MISSING), "{} {errors:?}", good[i].text);
     }
+    let check = |what: &str, change: &dyn Fn(&mut Vec<Line>)| {
+        let mut lines = good.clone();
+        change(&mut lines);
+        let errors = print.altered(&lines);
+        assert!(errors.iter().any(|e| e == UNEXPECTED), "{what} {errors:?}");
+    };
+    // The one of the last object.
+    let find = |start: &str| good.iter().rposition(|line| line.text.starts_with(start)).unwrap();
+    let line = |lines: &mut Vec<Line>, from: usize, to: usize| {
+        let line = lines.remove(from);
+        lines.insert(if to > from { to - 1 } else { to }, line);
+    };
+    let after_a_move = |i: usize| i + good[i..].iter().position(|line| line.moves > 0).unwrap() + 1;
+    let last_move = |i: usize| good[..i].iter().rposition(|line| line.moves > 0).unwrap();
+    for (what, start) in [("The detector", "M981 S1"), ("The recovery", "; open"), ("The scan", "M976")] {
+        let i = find(start);
+        check(what, &|lines| line(lines, i, after_a_move(i)));
+    }
+    let (open, close) = (find("; open powerlost"), find("; close powerlost"));
+    let layer = good[..open].iter().rposition(|line| line.text.starts_with("; layer ")).unwrap();
+    check("The recovery before its layer", &|lines| line(lines, open, layer));
+    check("The end of the recovery before the last path", &|lines| line(lines, close, last_move(close)));
+    for start in ["M981 S0", "; MACHINE_END"] {
+        let i = find(start);
+        check("The end before the last path", &|lines| line(lines, i, last_move(i)));
+    }
+    check("Another line", &|lines| lines[find("M981 S1")].text = "M981 S0 P20000".into());
 }
 
 /// Paths that fit each other but not what the settings make bridges of.
@@ -500,7 +502,7 @@ fn the_checks_find_a_wrong_way_to_the_next_object() {
     // The way itself, also in the plan.
     let altered = |change: &dyn Fn(&mut Vec<crate::Position>)| {
         let mut plan = print.plan();
-        let policy = plan.transfer_policy.as_mut().unwrap();
+        let policy = &mut plan.transfer_policy;
         let mut routes = (*print.get(&policy.routes)).clone();
         let way = routes.iter_mut().rfind(|t| t.gap.to[2] < t.gap.from[2]).unwrap();
         let first = way.wipe_count;
@@ -684,18 +686,17 @@ fn the_checks_find_a_wrong_plan() {
 
     let mut plan = print.plan();
     let geometry = print.get(&plan.flow_geometry);
-    let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
-    let mut strands = strands.clone();
+    let mut strands = (*geometry.1).clone();
     let one = strands.len() / 2;
     strands[one].mm3_per_mm *= 1.3;
-    let changed = (geometry.0.clone(), Artifact::new(Some(Fits::Exact(strands))));
+    let changed = (geometry.0.clone(), Artifact::new(strands));
     plan.flow_geometry = Port::source("Altered strands", Artifact::new(changed));
     let errors = print.errors(plan);
     assert!(errors.iter().any(|e| e.contains("Material differs")), "{errors:?}");
 
     // Under pressure to the next layer.
     let mut plan = print.plan();
-    let policy = plan.transfer_policy.as_mut().unwrap();
+    let policy = &mut plan.transfer_policy;
     let (routes, decisions) = (print.get(&policy.routes), print.get(&policy.decisions));
     let mut decisions = (*decisions).clone();
     let gap = routes.iter().position(|t| t.gap.from[2] != t.gap.to[2]).unwrap();
@@ -976,7 +977,6 @@ impl<'a> Extruded<'a> {
         let plan = print.plan();
         let lines = lines(&print.get(&plan.gcode));
         let geometry = print.get(&plan.flow_geometry);
-        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
         let travels = |m: &crate::Move| m.kind == crate::MoveKind::Travel;
         let length = |(from, m): (crate::Position, &crate::Move)| {
             let [x, y] = [0, 1].map(|i| (m.to[i] - from[i]) as f64 / 1000.);
@@ -990,7 +990,7 @@ impl<'a> Extruded<'a> {
             start..end
         });
         let paths = paths.collect();
-        Self { print, lines, strands: strands.clone(), lengths, paths }
+        Self { print, lines, strands: (*geometry.1).clone(), lengths, paths }
     }
 
     /// A line or an arc as long as this or a little longer, which is no wall over air.
@@ -1029,7 +1029,7 @@ impl<'a> Extruded<'a> {
         });
         lines[line].text = words.collect::<Vec<_>>().join(" ");
         let geometry = self.print.get(&plan.flow_geometry);
-        let changed = (geometry.0.clone(), Artifact::new(Some(Fits::Exact(strands))));
+        let changed = (geometry.0.clone(), Artifact::new(strands));
         plan.flow_geometry = Port::source("Altered strands", Artifact::new(changed));
         plan.gcode = Port::source("Altered listing", Artifact::new(listing(&lines)));
         let flow = self.print.get(&plan.with_replay().replay.unwrap().flow);
@@ -1123,7 +1123,7 @@ fn the_checks_find_long_ways_without_a_retraction() {
         all
     };
     let print = Print::new();
-    let travel = |plan: Plan| print.get(&plan.with_replay().replay.unwrap().travel.unwrap());
+    let travel = |plan: Plan| print.get(&plan.with_replay().replay.unwrap().travel);
     let far = |strength| {
         let edit: fn(&mut crate::Planning) = |p| p.machine.retraction.min_travel_um = 60_000;
         let mut plan = Print { edit, strength, ..Print::new() }.plan();
@@ -1163,9 +1163,8 @@ fn the_checks_find_long_ways_without_a_retraction() {
     for known in [0, 10, 500] {
         let mut plan = far(print.strength);
         let geometry = print.get(&plan.flow_geometry);
-        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
-        assert!(strands.len() > known);
-        let first = Artifact::new(Some(Fits::Exact(strands[..known].to_vec())));
+        assert!(geometry.1.len() > known);
+        let first = Artifact::new(geometry.1[..known].to_vec());
         plan.flow_geometry = Port::source("Missing strands", Artifact::new((geometry.0.clone(), first)));
         let found = messages(&travel(plan).issues);
         assert!([LOST, UNKNOWN].iter().all(|issue| found.iter().any(|e| e == issue)), "{found:?}");
@@ -1181,7 +1180,7 @@ fn the_checks_find_long_ways_without_a_retraction() {
 
     // Inside of another object is outside of its own.
     let several = Print::of(prints::plate_with_several(), false);
-    let travel = |plan: Plan| several.get(&plan.with_replay().replay.unwrap().travel.unwrap());
+    let travel = |plan: Plan| several.get(&plan.with_replay().replay.unwrap().travel);
     let good = travel(several.plan());
     assert!(good.direct > 5 && good.issues.is_empty(), "{:?}", good.issues);
     let mut plan = several.plan();

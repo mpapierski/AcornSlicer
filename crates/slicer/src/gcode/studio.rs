@@ -55,8 +55,6 @@ impl Stage for Listing {
             // Without the limits of a printer its listing says nothing about the layers.
             layers: controller.map_or(0, |_| written.script.layers.len()),
             max_z_um: written.script.top_um(),
-            tags: &[],
-            progress: &[],
             first_fan,
             auxiliary_fan,
             controller,
@@ -244,7 +242,7 @@ impl Writer<'_> {
 
     fn start(&mut self, vendor: &VendorMotion, objects: Option<Label>) -> Result<()> {
         self.line(super::INSPECTION_ONLY);
-        vendor.header(&mut self.code, None);
+        vendor.header(&mut self.code);
         self.of_job(HookKind::MachineStart)?;
         self.printer(Place::After(HookKind::MachineStart, 0));
         if let Some(objects) = objects {

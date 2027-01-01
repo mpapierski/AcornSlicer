@@ -261,13 +261,14 @@ pub struct ProcessSpeeds {
     pub outer_wall_acceleration: Option<Sourced<f64>>,
 }
 impl Default for ProcessSpeeds {
-    /// Our speeds, and Studio's rules from its PrintConfig.cpp for walls that need others.
+    /// Those of the slicer.
     fn default() -> Self {
-        let v = slicer::SpeedSettings::default();
+        let slicer::Planning { acceleration, machine: slicer::MachineSettings { speed: v, .. }, .. } =
+            slicer::Planning::default();
         Self {
             wall_mm_s: v.wall_mm_s,
             inner_wall_mm_s: v.inner_wall_mm_s,
-            small_loop: SpeedOrPercent::percent(50),
+            small_loop: v.small_loop,
             small_loop_um: v.small_loop_um,
             first_layer_mm_s: v.first_layer_mm_s,
             first_fill_mm_s: v.first_fill_mm_s,
@@ -275,15 +276,15 @@ impl Default for ProcessSpeeds {
             gap_mm_s: v.gap_mm_s,
             skin_mm_s: v.skin_mm_s,
             top_mm_s: v.top_mm_s,
-            smooth_coefficient_milli: 80_000,
-            vertical_shell: SpeedOrPercent::percent(80),
+            smooth_coefficient_milli: v.smooth_coefficient_milli,
+            vertical_shell: v.vertical_shell,
             overhang: OverhangSpeeds {
                 bridge_mm_s: v.bridge_mm_s,
                 unsupported_mm_s: v.overhang_wall_mm_s,
                 bands_mm_s: v.overhang_bands_mm_s,
             },
             travel_mm_s: v.travel_mm_s,
-            acceleration: Default::default(),
+            acceleration,
             sparse_percent: None,
             default_acceleration: None,
             initial_layer_acceleration: None,
@@ -327,20 +328,16 @@ pub struct ProcessProfile {
     pub slice: SliceSettings,
     pub strength: Strength,
     pub widths: LineWidths,
-    pub plane_side: mesh::PlaneSide,
-    pub section_xy: slicer::SectionXY,
-    pub section_z: slicer::SectionZ,
     pub slice_closing_radius_um: u32,
     pub bridges: slicer::BridgeSettings,
     pub vertical_shell: slicer::VerticalShell,
-    pub classic: Option<slicer::ClassicSettings>,
-    pub surfaces: Option<slicer::SurfaceSettings>,
+    pub classic: slicer::ClassicSettings,
+    pub surfaces: slicer::SurfaceSettings,
     pub detect_narrow_internal_solid_infill: bool,
     pub detect_floating_vertical_shell: bool,
     pub top_shell_thickness_um: u32,
     pub bottom_shell_thickness_um: u32,
     pub infill_retraction: InfillRetraction,
-    pub bead_shape: slicer::BeadShape,
     pub elephant_foot_um: u32,
     pub brim: slicer::BrimSettings,
     pub infill_overlap_percent: u8,
@@ -348,7 +345,6 @@ pub struct ProcessProfile {
     pub curves: slicer::Curves,
     pub seam: Seam,
     pub sequence: slicer::Sequence,
-    pub routing: slicer::Routing,
     pub loop_direction: slicer::LoopDirection,
     pub seam_placement_away_from_overhangs: bool,
     pub seam_gap: SeamGap,
@@ -360,57 +356,37 @@ pub struct ProcessProfile {
 }
 
 impl Default for ProcessProfile {
-    /// What Bambu Studio v02.09.02.62 takes for settings that a preset leaves open, from its
-    /// PrintConfig.cpp, so that its algorithms make the paths. Layers, widths, shells, infill and
-    /// most speeds are ours.
+    /// What the slicer takes for settings that a preset leaves open. Those that depend on the tool
+    /// or the material are rules here.
     fn default() -> Self {
+        let p = slicer::Planning::default();
         Self {
             slice: SliceSettings::default(),
             strength: Strength::default(),
-            widths: LineWidths::default(),
-            // TriangleMeshSlicer.cpp:195-225, 503-510. Only top edges contribute on an exact tie
-            // after centering the mesh and placing it back on the plate.
-            plane_side: mesh::PlaneSide::Below,
-            section_xy: slicer::SectionXY::Centered,
-            section_z: slicer::SectionZ::Centered,
-            slice_closing_radius_um: 49,
-            bridges: slicer::BridgeSettings { enabled: true, ..Default::default() },
-            vertical_shell: slicer::VerticalShell::Enabled,
-            classic: Some(slicer::ClassicSettings {
-                top_one_wall: slicer::TopOneWall::All,
-                ..Default::default()
-            }),
-            surfaces: Some(slicer::SurfaceSettings {
-                minimum_sparse_area_milli_mm2: 15_000,
-                top_pattern: slicer::TopPattern::Rectilinear,
-                monotonic_bottom: false,
-                monotonic_sub_top: true,
-            }),
-            detect_narrow_internal_solid_infill: true,
-            detect_floating_vertical_shell: true,
-            top_shell_thickness_um: 0,
-            bottom_shell_thickness_um: 0,
+            widths: p.widths,
+            slice_closing_radius_um: p.slice_closing_radius_um,
+            bridges: p.bridges,
+            vertical_shell: p.vertical_shell,
+            classic: p.classic,
+            surfaces: p.surfaces,
+            detect_narrow_internal_solid_infill: p.detect_narrow_internal_solid_infill,
+            detect_floating_vertical_shell: p.detect_floating_vertical_shell,
+            top_shell_thickness_um: p.top_shell_thickness_um,
+            bottom_shell_thickness_um: p.bottom_shell_thickness_um,
             infill_retraction: InfillRetraction::Auto,
-            bead_shape: slicer::BeadShape::Rounded,
-            elephant_foot_um: 0,
-            brim: slicer::BrimSettings {
-                auto: true,
-                support_mm_s: Speed::new(80),
-                ..Default::default()
-            },
-            infill_overlap_percent: 15,
-            wall_resolution: slicer::WallResolution { max_deviation_um: 10 },
-            // Not every printer knows arcs.
-            curves: slicer::Curves::Lines,
-            seam: Seam::Aligned,
-            sequence: slicer::Sequence::ByLayer,
-            routing: slicer::Routing::Studio,
-            loop_direction: slicer::LoopDirection::CounterClockwise,
-            seam_placement_away_from_overhangs: false,
+            elephant_foot_um: p.elephant_foot_um,
+            brim: p.brim,
+            infill_overlap_percent: p.infill_overlap_percent,
+            wall_resolution: p.wall_resolution,
+            curves: p.curves,
+            seam: p.seam,
+            sequence: p.sequence,
+            loop_direction: p.loop_direction,
+            seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
             seam_gap: SeamGap::NozzlePercent(15.),
             speeds: ProcessSpeeds::default(),
             tool_speeds: BTreeMap::new(),
-            raft_gap_nm: 100_000,
+            raft_gap_nm: p.raft_gap_nm,
         }
     }
 }

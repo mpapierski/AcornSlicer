@@ -2,7 +2,7 @@
 use mesh::{Plate, parse_stl};
 use plate_archive::{Appearance, inspect};
 use profiles::{Id, Registry};
-use slicer::{Routing, Slicer};
+use slicer::Slicer;
 use std::{env, fs, path::PathBuf, sync::atomic::AtomicBool};
 
 fn main() -> Result<(), String> {
@@ -11,12 +11,11 @@ fn main() -> Result<(), String> {
         let at = args.iter().position(|arg| arg.as_os_str() == name);
         at.map(|i| args.remove(i)).is_some()
     };
-    let shorter = flag("--shorter");
     let time_lapse = !flag("--no-time-lapse");
     let (input,output,export) = match args.as_slice() {
         [input,output] => (input,output,false),
         [flag,input,output] if flag.as_os_str() == "--export-x1c" => (input,output,true),
-        _ => return Err("Usage · plate-archive [--shorter] [--no-time-lapse] object.stl output.preview.gcode.3mf or plate-archive [--shorter] [--no-time-lapse] --export-x1c object.stl output.gcode".into()),
+        _ => return Err("Usage · plate-archive [--no-time-lapse] object.stl output.preview.gcode.3mf or plate-archive [--no-time-lapse] --export-x1c object.stl output.gcode".into()),
     };
     let manifest = env::var_os("SLICER_BBL_MANIFEST")
         .map(PathBuf::from)
@@ -24,7 +23,6 @@ fn main() -> Result<(), String> {
     let mut registry = Registry::default();
     registry.import_manifest(&manifest)?;
     let mut job = registry.job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)?;
-    job.overrides.routing = shorter.then_some(Routing::Shorter);
     job.overrides.time_lapse = Some(time_lapse);
     let mut plate = Plate::default();
     registry.resolve(&job)?.update_plate(&mut plate);

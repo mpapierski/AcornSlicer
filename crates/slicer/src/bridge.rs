@@ -10,37 +10,13 @@ mod expansion;
 pub use expansion::DirectionGuides;
 mod raster;
 use crate::{
-    ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
+    BridgeSettings, ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
     stages::Normalize,
 };
 pub use candidates::BridgeCandidates;
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
 pub use raster::BridgeDraft;
 use raster::SpanLines;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BridgeSettings {
-    pub enabled: bool,
-    /// Diameter of the selected tool, independent of solid line width.
-    pub nozzle_um: u32,
-    pub flow_permille: u32,
-    /// Zero selects automatic direction, 180 selects the X axis.
-    pub angle_degrees: u16,
-    /// Internal strands are always round. Open-air strands can be thin.
-    pub thick_external: bool,
-}
-
-impl Default for BridgeSettings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            nozzle_um: 400,
-            flow_permille: 1000,
-            angle_degrees: 0,
-            thick_external: false,
-        }
-    }
-}
 
 impl BridgeSettings {
     pub(crate) fn round_line(self) -> Line {
@@ -52,11 +28,7 @@ impl BridgeSettings {
         }
     }
     pub(crate) fn external_flow(self) -> ExternalFlow {
-        if self.enabled && self.thick_external {
-            ExternalFlow::Round
-        } else {
-            ExternalFlow::Thin(if self.enabled { self.flow_permille } else { 1000 })
-        }
+        if self.thick_external { ExternalFlow::Round } else { ExternalFlow::Thin(self.flow_permille) }
     }
 }
 
@@ -337,7 +309,7 @@ pub(crate) struct Detection {
     pub classic: Option<LayerPort<geometry::FineRegions>>,
     pub settings: BridgeSettings,
     pub solid: Line,
-    pub bead_shape: crate::BeadShape,
+    pub bead_shape: crate::bead::BeadShape,
     pub layer_um: u32,
     pub over_sparse: bool,
     pub walls: u8,

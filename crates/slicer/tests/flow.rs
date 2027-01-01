@@ -1,6 +1,6 @@
-use mesh::{Mesh, ObjectId, PlaneSide, Plate, SliceSettings};
+use mesh::{Mesh, ObjectId, Plate, SliceSettings};
 use slicer::{
-    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, SectionZ, Segment, Slicer,
+    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, Segment, Slicer,
     Strength,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -29,9 +29,7 @@ fn run_with(
 }
 fn run(s: &Slicer, plate: &Plate, strength: Strength, options: &HashMap<ObjectId, Overrides>) -> Report {
     let plan = s.plan_with(plate, SliceSettings::default(), strength, options, planning());
-    let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert!(r.plan.branches.iter().all(|b| b.is_native()));
-    r
+    s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 fn plate_with(shape: Mesh) -> Plate {
     let mut plate = Plate::default();
@@ -321,62 +319,6 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
         // The wall is half a line inside of the slope, which is at 45°.
         let wall = 19_000. - 2000. * layer as f64 - width * 0.5_f64.sqrt();
         assert!((along as f64 - wall).abs() <= 2., "{along} {wall} on {layer}");
-    }
-}
-
-#[test]
-fn a_coplanar_step_obeys_the_vertex_policy_after_rounding_the_midplane_once() {
-    // The short island ends one f32 step below, on, or above the cut.
-    // A taller island keeps the cut internal in all three cases.
-    let s = Slicer::default();
-    for (first_layer_height, index, plane) in [(0.2, 25, 5.1_f32), (0.23, 3, 0.73_f32)] {
-        let settings = SliceSettings { first_layer_height, layer_height: 0.2 };
-        for z in [plane.next_down(), plane, plane.next_up()] {
-            let mut mesh = Mesh::cuboid([0.; 3], [4., 4., z]);
-            add(&mut mesh, [6., 0., 0.], [10., 4., plane + 1.]);
-            let plate = plate_with(mesh);
-            for plane_side in [PlaneSide::Above, PlaneSide::Solid] {
-                let planning = Planning { plane_side, ..planning() };
-                let plan = s.plan_with(&plate, settings, no_skins(), &HashMap::new(), planning);
-                let regions = &plan.branches[0].regions.at(LayerId(index));
-                let section = s.engine.evaluate(regions, &AtomicBool::new(false)).unwrap().value;
-                let include = z > plane || (z == plane && plane_side == PlaneSide::Solid);
-                assert_eq!(section.len(), 1 + usize::from(include), "{z:?} {plane_side:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn centered_height_and_face_ties_are_independent_cut_inputs() {
-    use PlaneSide::{Below, Solid};
-    use SectionZ::{Centered, Direct};
-
-    // The top at 0.3 becomes 0.29999995 after the two f32 transforms.
-    // The underside at 0.5 remains an exact tie. The third island sets
-    // the mesh center at 1.5 and supplies an unchanged section above it.
-    let mut steps = Mesh::cuboid([0.; 3], [4., 4., 0.3]);
-    for (x, z) in [(6., 0.5), (12., 0.)] {
-        add(&mut steps, [x, 0., z], [x + 4., 4., 3.]);
-    }
-    let plate = plate_with(steps);
-    let s = Slicer::default();
-    for (section_z, plane_side, expected, computed) in [
-        (Direct, Below, [2, 1], 1),
-        (Centered, Below, [1, 1], 1),
-        (Centered, Solid, [1, 2], 1),
-        (Centered, Below, [1, 1], 0),
-        (Direct, Below, [2, 1], 0),
-    ] {
-        let planning = Planning { plane_side, section_z, ..planning() };
-        let r = run_with(&s, &plate, SliceSettings::default(), no_skins(), planning);
-        assert_eq!(r.run.stats(&r.plan.branches[0].cut.node).computed, computed);
-        assert_eq!([r.layers[1].contours, r.layers[2].contours], expected);
-        assert_eq!(r.layers[3].contours, 2);
-        if (section_z, plane_side) == (Centered, Below) {
-            // The first slice had the same shapes, on other layers.
-            assert!(!names(&r).contains("Slice closing"));
-        }
     }
 }
 

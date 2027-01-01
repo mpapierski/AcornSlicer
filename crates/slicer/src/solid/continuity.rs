@@ -6,12 +6,18 @@ use crate::{
     Direction, Regions, Ring, WallPaths,
     bead::Line,
     connect::{RowBoundary, fitted_turns, solid_turns},
-    fitted::RowFit,
     geometry::{self, Insets},
     stages::Normalize,
 };
 use pipeline::{Artifact, LayerPort, Result, Stage};
 use std::ops::Range;
+
+/// The distance that lets rows fill an area, and the line they started from.
+#[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]
+pub(crate) struct RowFit {
+    pub nominal: Line,
+    pub spacing_nm: i64,
+}
 
 #[derive(Hash, PartialEq, Eq)]
 pub(super) enum Strategy {

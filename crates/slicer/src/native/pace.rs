@@ -314,9 +314,9 @@ impl Stage for MoveRates {
     /// The last two are the speed of each move among the speeds, and those.
     type Input = (Artifact<(Artifact<Vec<FlowDemand>>, Artifact<Vec<Option<u32>>>)>, Artifact<Feeds>);
     type Output = SpeedPlan;
-    const NAME: &'static str = SpeedSettings::NAME;
+    const NAME: &'static str = "Speed";
     fn settings(&self) -> String {
-        self.0.settings()
+        self.0.describe()
     }
     fn run(&self, (input, speeds): &Self::Input) -> Result<SpeedPlan> {
         let (demand, paces) = &**input;
@@ -336,6 +336,6 @@ impl Stage for MoveRates {
         demand.iter().zip(paces.iter()).map(rate).collect()
     }
     fn bytes(out: &SpeedPlan) -> usize {
-        SpeedSettings::bytes(out)
+        out.capacity() * size_of::<Rate>()
     }
 }

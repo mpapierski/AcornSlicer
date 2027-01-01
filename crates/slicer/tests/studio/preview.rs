@@ -3,7 +3,7 @@
 //! from the stages that decide on the print, and nothing works for it unseen.
 use super::prints::{plan_with_templates, plate_with, standard};
 use mesh::{Mesh, Plate};
-use slicer::{Action, Planning, Report, Routing, Slicer};
+use slicer::{Action, Planning, Report, Slicer};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
@@ -70,26 +70,6 @@ fn areas_are_drawn_by_stages_of_their_layers() {
         assert_eq!(runs(&undone, name), [0, layers], "{name}");
     }
     assert_eq!(runs(&undone, "Body replay"), [0, 1]);
-}
-
-/// Stages that only the paths of the µm grid need, or that decide on nothing any more.
-#[test]
-fn plans_with_the_ports_have_no_work_of_the_older_order() {
-    let r = slice(&Slicer::default(), &joint(), |_| {});
-    for name in ["Hop areas", "Top moves", "Kinematics", "Slowdown", "Timing"] {
-        assert_eq!(runs(&r, name), [0, 0], "{name}");
-    }
-    assert!(r.plan.branches[0].exposed_tops.is_none());
-    assert!(r.plan.nominal.is_none());
-    assert!(r.layer_times.iter().all(|layer| layer.nominal_ms.is_none() && layer.duration_ms > 0));
-    // The older order still has all of them.
-    let older = slice(&Slicer::default(), &joint(), |p| p.routing = Routing::Shorter);
-    assert!(!older.plan.branches[0].is_native());
-    assert!(older.plan.branches[0].exposed_tops.is_some());
-    for name in ["Hop areas", "Top moves", "Kinematics", "Slowdown", "Timing"] {
-        assert_ne!(runs(&older, name), [0, 0], "{name}");
-    }
-    assert!(older.layer_times.iter().all(|layer| layer.nominal_ms.is_some()));
 }
 
 /// Minutes that the printer counts down from, by its first mark.

@@ -633,7 +633,7 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
         p
     };
     let small = beam(10.);
-    let checked = inspect(&engine, registry, job, &small, Appearance::default(), &cancel).unwrap();
+    let checked = inspect(&engine, &registry, &job, &small, Appearance::default(), &cancel).unwrap();
     let b = &checked.report.plan.branches[0];
     let layer = slicer::LayerId(15);
     let lines = checked.report.bridge_lines(b, false, layer).unwrap();
@@ -643,15 +643,15 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let audit = checked
         .report
         .run
-        .layer_output(&b.support.as_ref().unwrap().islands, layer)
+        .layer_output(&b.support.islands, layer)
         .unwrap();
     assert!((9500..=9700).contains(&audit.free_line_um));
-    export_x1c(&engine, registry, job, &small, &cancel).unwrap();
+    export_x1c(&engine, &registry, &job, &small, &cancel).unwrap();
     let large = beam(40.);
     let preview = slice_preview(
         &engine,
-        registry,
-        job,
+        &registry,
+        &job,
         &large,
         None,
         &Default::default(),
@@ -675,30 +675,11 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
             .iter()
             .all(|gate| preview.report.run.stats(&gate.node).logical == 1)
     );
-    let error = export_x1c(&engine, registry, job, &large, &cancel)
+    let error = export_x1c(&engine, &registry, &job, &large, &cancel)
         .err()
         .unwrap();
     assert!(error.contains("span"), "{error}");
     assert_eq!(reason, error);
-}
-
-#[test]
-fn installed_export_requires_reviewed_section_choices() {
-    let Some((mut registry, job)) = installed() else {
-        return;
-    };
-    let engine = Slicer::default();
-    let cancel = AtomicBool::new(false);
-    let plate = block();
-    use mesh::PlaneSide;
-    use slicer::SectionZ;
-    for (z, side) in [(SectionZ::Direct, PlaneSide::Below), (SectionZ::Centered, PlaneSide::Solid)] {
-        let process = &mut registry.processes.get_mut(&job.process).unwrap().data;
-        process.section_z = z;
-        process.plane_side = side;
-        let result = export_x1c(&engine, &registry, &job, &plate, &cancel);
-        assert!(result.err().unwrap().contains("geometry"));
-    }
 }
 
 /// A bundle of only the presets of the job, where the one of this kind has a setting of its own.

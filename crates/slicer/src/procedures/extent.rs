@@ -4,10 +4,10 @@
 use crate::native::BrimAreas;
 use crate::slices::SliceBranch;
 use crate::stages::{Source, Tops};
-use crate::{Islands, Placement, Planning, Regions, Sequence, native::one_by_one};
+use crate::{Islands, Placement, Planning, Sequence, native::one_by_one};
 use clipper6::EPSILON;
 use mesh::{Aabb, ObjectFrame, ObjectId};
-use pipeline::{Artifact, LayerId, LayerPort, Port, Result, Stage};
+use pipeline::{Artifact, LayerId, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -156,31 +156,13 @@ pub(crate) struct Extent {
 }
 
 impl Extent {
-    /// `islands` are missing on the coarse grid, where the model's own box has to do.
-    pub(crate) fn new(
-        object: ObjectId,
-        mesh: &Port<Source>,
-        tops: &Port<Tops>,
-        islands: Option<&SliceBranch>,
-        regions: &LayerPort<Regions>,
-    ) -> Self {
-        let Some(slices) = islands else {
-            return Self {
-                object,
-                layers: regions.all().zip(tops).derive("Layers of the object", |(layers, tops)| {
-                    let filled = |layer: &Artifact<Regions>| !layer.is_empty();
-                    let top = layers.iter().rposition(filled).map_or(0, |top| top + 1);
-                    Stack::new(tops, &(layers.iter().position(filled).unwrap_or(top)..top))
-                }),
-                foot: mesh.derive("Model on the bed", |mesh| Foot { bounds: mesh.bounds, islands: None }),
-            };
-        };
+    pub(crate) fn new(object: ObjectId, mesh: &Port<Source>, slices: &SliceBranch) -> Self {
         let islands = slices.of_object().outlines.all();
         Self {
             object,
             layers: slices
                 .kept
-                .zip(tops)
+                .zip(&slices.tops)
                 .derive("Layers of the object", |(kept, tops)| Stack::new(tops, kept)),
             foot: mesh.zip(&islands).derive("Model on the bed", |(mesh, layers)| Foot {
                 bounds: mesh.bounds,
@@ -273,8 +255,7 @@ mod tests {
     fn tops(kept: Range<usize>) -> Artifact<Stack> {
         let top = Some(1.6_f64.to_bits());
         let heights = mesh::SliceSettings::default().into();
-        let section_z = crate::SectionZ::Centered;
-        let tops = MakeLayers { section_z, heights, least_um: 80 }.run(&top).unwrap();
+        let tops = MakeLayers { heights, least_um: 80 }.run(&top).unwrap();
         Artifact::new(Stack::new(&tops, &kept))
     }
 
@@ -338,7 +319,7 @@ mod tests {
             Artifact::new(Foot { bounds: Some(*bounds), islands })
         };
         let place = |(i, (_, _, offset)): (usize, &(_, _, _))| {
-            Placement::new(ObjectId(i as u64 + 1), *offset)
+            Placement::new(ObjectId(i as u64 + 1), *offset, Default::default())
         };
         let feet = Artifact::new(objects.iter().map(foot).collect::<Vec<_>>());
         let placements = Artifact::new(objects.iter().enumerate().map(place).collect::<Vec<_>>());

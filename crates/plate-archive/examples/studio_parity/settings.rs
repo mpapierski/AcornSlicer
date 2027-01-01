@@ -54,13 +54,12 @@ const MODELS: &str = include_str!("models.txt");
 const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 /// The one public part where that shows, so that the reference recorded on a Mac is another one.
 const OTHER_SINE: &str = "held-out-spacer";
-/// Options that Studio does not have, or that keep our own algorithms: see "Options of our own" in
-/// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
-const OWN: [&str; 16] = [
+/// Options that Studio does not have, or that change nothing in what it prints without a raft or
+/// supports. All other ones need an edit in `settings.txt`.
+const OWN: [&str; 12] = [
     "ApproachLift",
     "StartupPrime",
     "ParkLift",
-    "InfillConnectionLength",
     "BedWidth",
     "BedDepth",
     "BuildHeight",
@@ -68,9 +67,6 @@ const OWN: [&str; 16] = [
     "GantryHeight",
     "SupportSpeed",
     "RaftGap",
-    "routing",
-    "bead_shape",
-    "bridges",
     "dialect",
     "time_lapse",
 ];
@@ -118,7 +114,7 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
 const FIXED: [&str; 36] = [
-    // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
+    // With another value the import names it, or we refuse to print.
     "gcode_flavor",
     "timelapse_type",
     "wall_generator",
@@ -1032,9 +1028,6 @@ impl Sweep<'_> {
         let mut problems = Vec::new();
         if !agrees(&report, "") {
             problems.push("only our check says that the head or the rods could hit something".into());
-        }
-        if report.plan.studio.is_none() {
-            problems.push("not Studio's order".into());
         }
         // Studio, too, stays below the end of the purge line with some settings.
         let known = "Approach does not clear the end of the purge procedure";

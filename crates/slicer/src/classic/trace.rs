@@ -3,7 +3,7 @@
 //! Separate the deposited paths from the positions known to the Studio
 //! search before rounding. Filtering preserves their correspondence.
 use super::{GapPath, GapPaths, axis::WorkingChain};
-use crate::{BeadShape, Point, bead, geometry::FinePolygons};
+use crate::{Point, bead::{self, BeadShape}, geometry::FinePolygons};
 use pipeline::Artifact;
 
 #[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]

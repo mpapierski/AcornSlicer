@@ -119,8 +119,8 @@ mod tests {
             Artifact::new(None),
         ]);
         let places = Artifact::new(vec![
-            crate::Placement::new(a, [0.4, 0.6]),
-            crate::Placement::new(b, [0.6, 0.6]),
+            crate::Placement::new(a, [0.4, 0.6], Default::default()),
+            crate::Placement::new(b, [0.6, 0.6], Default::default()),
         ]);
         let layout = Layout { origin: [-200, -800] }.run(&(places, sections)).unwrap();
         assert_eq!(

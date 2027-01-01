@@ -2,7 +2,7 @@
 //! Bambu Studio v02.09.02.62, LayerRegion::bridging_flow(frPerimeter)
 //! and Flow::with_cross_section. Select the bead after clipping the seam.
 //! Neither changing a feed nor changing the order changes this projection.
-use crate::{BeadShape, MoveKind, Segment, Wall, WallBand, bridge::ExternalFlow};
+use crate::{MoveKind, Segment, Wall, WallBand, bead::BeadShape, bridge::ExternalFlow};
 use pipeline::{Result, Stage};
 
 /// Sorted, directed pieces of the deposited wall with bridge cross sections.
@@ -58,7 +58,7 @@ impl WallStrand {
             ExternalFlow::Thin(ratio) => Self::Thin {
                 inner_um: p.widths.inner_um,
                 height_um,
-                shape: p.bead_shape,
+                shape: BeadShape::Rounded,
                 ratio,
             },
         }

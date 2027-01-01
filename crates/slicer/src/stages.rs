@@ -285,24 +285,6 @@ fn ring_bytes(r: &Ring) -> usize {
     r.capacity() * size_of::<Point>()
 }
 
-/// Choose the origin of the micrometre grid used to project fine cuts.
-/// Both variants keep the slice independent of the instance position.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SectionXY {
-    #[default]
-    Direct,
-    Centered,
-}
-
-/// How to transform vertex heights before intersecting the layer planes.
-/// The tie policy is a separate choice, applied after this transform.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum SectionZ {
-    #[default]
-    Direct,
-    Centered,
-}
-
 /// Where layers of an object end above the bed, in millimetres. All bits are those of Studio.
 #[derive(Clone, Debug, Default)]
 pub struct Tops {
@@ -376,25 +358,16 @@ pub struct Planes {
 /// Which layers an object has.
 #[derive(Hash)]
 pub struct MakeLayers {
-    pub section_z: SectionZ,
     pub heights: Heights,
     /// `min_layer_height`, or zero for Studio's default.
     pub least_um: u32,
 }
 
 impl MakeLayers {
-    /// The input: the top of the object above the bed as bits of millimetres, or none without
-    /// a mesh.
-    pub(crate) fn object(source: &Source, section_z: SectionZ, z: f32) -> Option<u64> {
-        let bounds = source.bounds?;
-        let top = match section_z {
-            SectionZ::Direct => f64::from(bounds.max[2] + z),
-            SectionZ::Centered => {
-                let rise = f64::from(z) + f64::from(bounds.min[2]);
-                mesh::ObjectFrame::new(bounds).height(bounds) + rise
-            }
-        };
-        Some(top.to_bits())
+    /// The input: the top of an object that stands on the bed, as bits of millimetres, or none
+    /// without a mesh.
+    pub(crate) fn object(source: &Source) -> Option<u64> {
+        source.bounds.map(|bounds| mesh::ObjectFrame::new(bounds).height(bounds).to_bits())
     }
 }
 
@@ -405,30 +378,18 @@ impl Stage for MakeLayers {
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         let Heights { first_um, normal_um } = self.heights;
-        let least = match self.section_z {
-            SectionZ::Direct => String::new(),
-            SectionZ::Centered => format!(" · nozzle from {:.2} mm", mm(self.least_um)),
-        };
-        format!("{:.2} mm · first {:.2} mm{least}", mm(normal_um), mm(first_um))
+        let [height, first, least] = [normal_um, first_um, self.least_um].map(mm);
+        format!("{height:.2} mm · first {first:.2} mm · nozzle from {least:.2} mm")
     }
     fn run(&self, top: &Option<u64>) -> Result<Tops> {
         let object = f64::from_bits(top.ok_or("Empty mesh")?);
         let limit = SliceSettings::MAX_LAYERS;
+        let mm = |um: u32| f64::from(um) / 1000.;
         let Heights { first_um, normal_um } = self.heights;
-        let print_z = match self.section_z {
-            SectionZ::Direct => {
-                let count = self.heights.settings().layers(object as f32).len() as u64;
-                let um = |i: u64| u64::from(first_um) + i * u64::from(normal_um);
-                (0..count).map(|i| um(i) as f64 / 1000.).collect()
-            }
-            SectionZ::Centered => {
-                let mm = |um: u32| f64::from(um) / 1000.;
-                // min_layer_height_from_nozzle()
-                let least = if self.least_um == 0 { 0.07 } else { mm(self.least_um).max(0.01) };
-                let [first, height] = [first_um, normal_um].map(mm);
-                LayerHeights { first, height, least: least.min(height), object }.tops(limit)
-            }
-        };
+        let [first, height] = [first_um, normal_um].map(mm);
+        // min_layer_height_from_nozzle()
+        let least = if self.least_um == 0 { 0.07 } else { mm(self.least_um).max(0.01) };
+        let print_z = LayerHeights { first, height, least: least.min(height), object }.tops(limit);
         let truncated = !object.is_finite() || print_z.len() == limit;
         Ok(Tops { print_z, truncated })
     }
@@ -437,25 +398,18 @@ impl Stage for MakeLayers {
     }
 }
 
+/// The sections of a mesh that stands on the bed.
 #[derive(Hash)]
-pub struct Cut {
-    pub side: mesh::PlaneSide,
-    pub section_z: SectionZ,
-    pub z_bits: u32,
-}
+pub struct Cut;
 impl Stage for Cut {
     type Input = (Artifact<Source>, Artifact<Planes>);
     type Output = Cuts;
     const NAME: &'static str = "Contours";
     const VERSION: u32 = 15;
     fn settings(&self) -> String {
-        format!(
-            "{:?} Z · {:?} at ties · mesh-centred 10 nm detail",
-            self.section_z, self.side
-        )
+        "Centered Z · Below at ties · mesh-centred 10 nm detail".into()
     }
     fn run(&self, (source, planes): &Self::Input) -> Result<Cuts> {
-        let z = f32::from_bits(self.z_bits);
         let mesh = &source.mesh;
         let bounds = source.bounds.ok_or("Empty mesh")?;
         let Planes { middles, tops_um, truncated } = &**planes;
@@ -463,17 +417,15 @@ impl Stage for Cut {
         let mut open = 0;
         let mut layers = Vec::with_capacity(planes.len());
         let mut detail = Vec::with_capacity(planes.len());
-        // Keep the plate's Z registration, but all paths use object-local XY.
+        // TriangleMeshSlicer.cpp:195-225, 503-510. Only top edges contribute on an exact tie after
+        // centring the mesh and putting it back on the bed. All paths use object-local XY.
         // Bambu Studio v02.09.02.62, ModelVolume::center_geometry_after_creation
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
         // float endpoint is centred before scaling. Even a one-unit change
         // here can change a later Douglas–Peucker split at the shell edge.
-        let height = match self.section_z {
-            SectionZ::Direct => mesh::MeshHeight::Direct,
-            SectionZ::Centered => mesh::MeshHeight::Centered,
-        };
+        let (side, height) = (mesh::PlaneSide::Below, mesh::MeshHeight::Centered);
         let mesh::GridSections { sections, rings } =
-            mesh::slice_mesh_in_frame(mesh, z, &planes, self.side, height);
+            mesh::slice_mesh_in_frame(mesh, 0. - bounds.min[2], &planes, side, height);
         let audit = sections.audit;
         for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {
             let mut contours = Vec::new();
@@ -527,9 +479,7 @@ impl Stage for Cut {
         }
         // A ring that is a line in micrometres can still have an area. Whether it makes a layer
         // is up to Studio's closing.
-        while layers.last().is_some_and(Vec::is_empty)
-            && !(self.section_z == SectionZ::Centered && detail.last().is_some_and(|d| d.has_area()))
-        {
+        while layers.last().is_some_and(Vec::is_empty) && !detail.last().is_some_and(|d| d.has_area()) {
             layers.pop();
             detail.pop();
         }
@@ -582,6 +532,7 @@ impl SectionFrame {
         [p[0] - self.0[0], p[1] - self.0[1]]
     }
 
+    #[allow(dead_code)]
     pub(crate) fn source_mm(self, xy: [f32; 2]) -> [f64; 2] {
         std::array::from_fn(|i| f64::from(xy[i]) + self.0[i] as f64 / (1000 * Self::SCALE) as f64)
     }
@@ -637,6 +588,8 @@ impl Stage for Normalize {
     }
 }
 
+/// Older walls, which no plan reaches any more.
+#[allow(dead_code)]
 #[derive(Hash)]
 pub struct Classic {
     pub count: u8,
@@ -744,6 +697,7 @@ pub struct Rectilinear {
     pub step_nm: i64,
 }
 impl Rectilinear {
+    #[allow(dead_code)]
     pub fn new(density: Density, line: crate::bead::Line, pitch_um: f64) -> Self {
         // Studio casts the scanline spacing to coord_t at 10 nm resolution
         // before multiplying by the row index. Early µm rounding drifts.
@@ -802,19 +756,19 @@ mod tests {
     use pipeline::Fingerprint;
 
     /// Layers of the default heights, with the mesh on the bed.
-    fn cut(mesh: Mesh, side: mesh::PlaneSide, section_z: SectionZ) -> Cuts {
+    fn cut(mesh: Mesh) -> Cuts {
         let source = Source::new(Arc::new(mesh));
-        let top = MakeLayers::object(&source, section_z, 0.);
+        let top = MakeLayers::object(&source);
         let heights = mesh::SliceSettings::default().into();
-        let tops = MakeLayers { section_z, heights, least_um: 80 }.run(&top).unwrap();
+        let tops = MakeLayers { heights, least_um: 80 }.run(&top).unwrap();
         let input = (Artifact::new(source), Artifact::new(tops.planes()));
-        Cut { side, section_z, z_bits: 0_f32.to_bits() }.run(&input).unwrap()
+        Cut.run(&input).unwrap()
     }
 
     #[test]
     fn fine_cut_restores_the_original_frame_of_an_off_centre_mesh() {
         let mesh = Mesh::cuboid([8192.25, -16384.125, 0.], [8194.25, -16383.125, 0.2]);
-        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
+        let cuts = cut(mesh);
         let rings = cuts.detail[0].rings(&cuts.layers[0]);
         assert_eq!(rings.len(), 1);
         // Scaling before centring loses several 10 nm units here.
@@ -833,7 +787,7 @@ mod tests {
             let bar = Mesh::cuboid([2. + gap, 0., 0.], [4., 4., 0.2]);
             mesh.positions.extend(bar.positions);
             mesh.normals.extend(bar.normals);
-            cut(mesh, mesh::PlaneSide::default(), SectionZ::default())
+            cut(mesh)
         };
         let narrow = slots(0.0977);
         let wide = slots(0.0983);
@@ -859,7 +813,7 @@ mod tests {
         let keys = |zero: f32| {
             let mesh = Mesh::cuboid([zero; 3], [2., 4., 0.2]);
             let source = Fingerprint::of(&Source::new(Arc::new(mesh.clone())));
-            let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
+            let cuts = cut(mesh);
             [source, Fingerprint::of(&cuts)]
         };
         assert_eq!(keys(0.), keys(-0.));
@@ -876,7 +830,7 @@ mod tests {
         }
         mesh.normals
             .extend(small.normals.iter().map(|n| n.map(|v| -v)));
-        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
+        let cuts = cut(mesh);
         let regions = |rings: &[Ring]| {
             let mut areas: Vec<_> = rings.iter().map(|r| geometry::twice_area(r) / 2).collect();
             areas.sort();
@@ -934,7 +888,7 @@ mod tests {
 
         // A cuboid still has a single reusable closure input across heights.
         let mesh = Mesh::cuboid([0.; 3], [8., 4., 1.]);
-        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
+        let cuts = cut(mesh);
         assert_eq!(cuts.layers.len(), 5);
         assert!(
             cuts.layers
@@ -958,7 +912,7 @@ mod tests {
         let splinter = Mesh::cuboid([5., 0., 0.], [5.0004, 3., 3.]);
         mesh.positions.extend(splinter.positions);
         mesh.normals.extend(splinter.normals);
-        let cuts = cut(mesh.clone(), mesh::PlaneSide::Below, SectionZ::Centered);
+        let cuts = cut(mesh.clone());
         let planes: Vec<f32> = (0..cuts.layers.len())
             .map(|i| ((400 * i + 200) as f64 / 2000.) as f32)
             .collect();

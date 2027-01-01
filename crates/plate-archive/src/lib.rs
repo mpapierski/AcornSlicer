@@ -11,7 +11,7 @@ use md5::{Digest, Md5};
 use mesh::{Plate, PlateObject};
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{BedSurface, Job, Metadata, Registry, Resolved};
-use slicer::{Gcode, Plan, Report, Slicer, SparsePattern, Speed, WarningKind, procedures::FirmwarePolicy};
+use slicer::{Gcode, Report, Slicer, SparsePattern, Speed, WarningKind, procedures::FirmwarePolicy};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -137,9 +137,6 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }
     let mut inherited = resolved.inherited.planning;
     inherited.job.auxiliary_fan = p.job.auxiliary_fan;
-    if p.routing == slicer::Routing::Shorter {
-        inherited.routing = p.routing;
-    }
     if p.job
         .auxiliary_fan
         .is_none_or(|fan| fan.percent > 100 || fan.off_layers == 0)
@@ -182,7 +179,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
             "X1C requires 0.4 mm Auto lift through 249 mm and a 2 mm wipe with 0% pre-retract".into(),
         );
     }
-    if !p.check_infill_links()
+    if !p.reduce_infill_retraction
         || !p.machine.retraction.on_layer_change
         || p.machine.retraction.min_travel_um != 1000
         || registry.processes[&job.process].data.infill_retraction != profiles::InfillRetraction::Auto
@@ -192,31 +189,25 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
                 .into(),
         );
     }
-    let classic = slicer::ClassicSettings {
-        top_one_wall: slicer::TopOneWall::All,
-        ..Default::default()
-    };
-    if p.classic != Some(classic) || p.machine.speed.gap_mm_s != Speed::new(250) {
+    if p.classic != slicer::ClassicSettings::default() || p.machine.speed.gap_mm_s != Speed::new(250) {
         return Err("The X1C profile requires Classic walls with gap infill at 250 mm/s, overhang detection on, thin wall detection off and one wall on all tops at 200%".into());
     }
     if p.slice_closing_radius_um != 49 {
         return Err("The X1C profile requires a slice gap closing radius of 0.049 mm".into());
     }
-    if p.surfaces.is_none_or(|s| {
-        s.minimum_sparse_area_milli_mm2 != 15_000
-            || s.top_pattern != slicer::TopPattern::MonotonicLines
-            || !s.monotonic_bottom
-            || !s.monotonic_sub_top
-    }) {
+    let surfaces = slicer::SurfaceSettings {
+        minimum_sparse_area_milli_mm2: 15_000,
+        top_pattern: slicer::TopPattern::MonotonicLines,
+        monotonic_bottom: true,
+        monotonic_sub_top: true,
+    };
+    if p.surfaces != surfaces {
         return Err("The X1C profile requires monotonic bottom and sub-top fill, monotonic top lines and a minimum sparse infill area of 15 mm²".into());
     }
     // The one of the preset, and the one of the fixtures.
     let infill = (o.strength.sparse_pattern, o.strength.infill_degrees);
     if ![(SparsePattern::Grid, 45), (SparsePattern::Rectilinear, 0)].contains(&infill) {
         return Err("The X1C profile requires a grid at 45°, or rectilinear infill along the axes".into());
-    }
-    if o.strength.infill_connections != slicer::InfillConnections::Studio {
-        return Err("The X1C profile requires Studio's infill connection length".into());
     }
     if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());
@@ -232,14 +223,12 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || o.slice.first_layer_height != 0.2
         || p != &inherited
         || o.bed_size != resolved.inherited.bed_size
-        || p.support_check != Some(slicer::SupportSettings::default())
-        || !p.bridges.enabled
         || p.machine.speed.max_flow_milli > 21_000
         || o.strength.walls == 0
         || o.strength.top_layers == 0
         || o.strength.bottom_layers == 0
     {
-        return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength, auxiliary fan and Shorter travel overrides are supported".into());
+        return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength and auxiliary fan overrides are supported".into());
     }
     // The file would not have what these presets ask for, like supports.
     let presets = [
@@ -266,15 +255,14 @@ fn open_bridges(report: &Report) -> Option<String> {
     Some(format!("{moves} an end without support below"))
 }
 
-/// The sparse infill that is printed. Only Studio's order follows the settings.
-fn printed_infill(plan: &Plan) -> (&'static str, u16) {
-    let native = plan.branches.iter().find(|branch| branch.is_native());
-    match native.map(|branch| (branch.strength.sparse_pattern, branch.strength.infill_degrees)) {
-        Some((SparsePattern::Grid, degrees)) => ("grid", degrees),
-        Some((SparsePattern::Gyroid, degrees)) => ("gyroid", degrees),
-        Some((SparsePattern::Rectilinear, degrees)) => ("rectilinear", degrees),
-        None => ("rectilinear", 0),
-    }
+/// The sparse infill of the single object.
+fn sparse_infill(strength: slicer::Strength) -> (&'static str, u16) {
+    let pattern = match strength.sparse_pattern {
+        SparsePattern::Grid => "grid",
+        SparsePattern::Gyroid => "gyroid",
+        SparsePattern::Rectilinear => "rectilinear",
+    };
+    (pattern, strength.infill_degrees)
 }
 
 fn single_object(plate: &Plate) -> Result<&PlateObject> {
@@ -399,14 +387,6 @@ fn prepare<'a>(
         .with_replay();
     let report = slicer.slice(plan, cancel)?;
     report.checked_x1c_preview()?;
-    if report
-        .job
-        .events
-        .iter()
-        .any(|e| matches!(e.action, slicer::JobAction::Dwell { .. }))
-    {
-        return Err("X1C model cooling must not dwell on the last deposit".into());
-    }
     if report
         .layer_times
         .iter()

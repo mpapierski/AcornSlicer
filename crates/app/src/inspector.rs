@@ -44,13 +44,6 @@ fn producer<'a>(r: &Report, node: &'a slicer::Node) -> &'a slicer::Node {
     at
 }
 
-/// Whether a solve of its own slows the motion for cooling. In Studio's order the speeds before
-/// the only solve are already those after its cooling.
-pub(super) fn slows(r: &Report) -> bool {
-    let kinematics = r.plan.kinematics.node.id;
-    r.plan.nominal.as_ref().is_some_and(|nominal| nominal.node.id != kinematics)
-}
-
 fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
         Feature::GapAreas => b
@@ -139,9 +132,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .vertical_shell
             .as_ref()
             .map_or(&b.fill_areas.node, |p| &p.partition.node),
-        Feature::InternalBridge | Feature::ExternalBridge => b
-            .bridge_node(f == Feature::InternalBridge)
-            .unwrap_or(&b.fill_areas.node),
+        Feature::InternalBridge | Feature::ExternalBridge => b.bridge_node(f == Feature::InternalBridge),
         Feature::SparseArea
         | Feature::TopArea
         | Feature::BottomArea
@@ -261,7 +252,7 @@ fn views(r: &Report, object: Option<mesh::ObjectId>) -> Vec<(causes::Place, &Sta
         Some(id) => {
             r.plan.branches.iter().filter(|b| b.id == id).flat_map(Branch::stage_views).collect()
         }
-        None => r.plan.studio.iter().flat_map(slicer::StudioStages::all).collect(),
+        None => r.plan.studio.all().collect(),
     };
     let mut seen = HashMap::new();
     let place = |view: &StageView| {
@@ -381,12 +372,11 @@ impl Previous {
         if digest(r, b, f, id) == hash {
             return Some((hash, input().unwrap_or_else(|| "None".into())));
         }
-        let causes::Names { settings, other, of_order } = self.causes.names(causes::Place::Feature(b.id, f as usize), id);
+        let causes::Names { settings, other } = self.causes.names(causes::Place::Feature(b.id, f as usize), id);
         let reason = match (settings, other) {
-            _ if !b.is_native() && !of_order && input().is_some() => input(),
             (Some(settings), Some(other)) => Some(format!("{settings}, {other}")),
-            (None, other) if !of_order => input().or(other),
-            (settings, other) => settings.or(other),
+            (None, other) => input().or(other),
+            (settings, None) => settings,
         };
         Some((hash, reason.unwrap_or_else(|| "None".into())))
     }
@@ -456,15 +446,6 @@ impl Previous {
             Feature::Interior if before.infill_overlap_percent != planning.infill_overlap_percent => {
                 "Infill overlap"
             }
-            Feature::Walls
-            | Feature::Interior
-            | Feature::TopSkin
-            | Feature::BottomSkin
-            | Feature::Infill
-                if before.bead_shape != planning.bead_shape =>
-            {
-                "Bead shape"
-            }
             Feature::Walls if before.wall_resolution != planning.wall_resolution => {
                 "Wall resolution"
             }
@@ -479,33 +460,7 @@ impl Previous {
             Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
             // Studio types the slices by the layers right above and below.
-            Feature::TopMask | Feature::BottomMask if b.is_native() => {
-                if !changed(f) {
-                    return None;
-                }
-                "Adjacent regions"
-            }
-            Feature::TopMask if strength.top_layers != b.strength.top_layers => "Top layers",
-            Feature::BottomMask if strength.bottom_layers != b.strength.bottom_layers => {
-                "Bottom layers"
-            }
-            Feature::TopMask | Feature::BottomMask => {
-                let Dependency::Window(spec) = node(b, f).inputs[0].dependency else {
-                    unreachable!()
-                };
-                let now = spec.inputs(id, r.run.output(&b.cut)?.layers.len());
-                let prior = spec.inputs(id, old.layers.len());
-                if now != prior
-                    || now.into_iter().any(|i| {
-                        let current = r.run.layer_output(&b.regions, LayerId(i)).unwrap();
-                        current.fingerprint() != old.layers[i][Feature::Regions as usize]
-                    })
-                {
-                    "Region window"
-                } else {
-                    return None;
-                }
-            }
+            Feature::TopMask | Feature::BottomMask if changed(f) => "Adjacent regions",
             Feature::InternalBridge | Feature::ExternalBridge if before.bridges != planning.bridges => {
                 "Bridge settings"
             }
@@ -541,9 +496,6 @@ impl Previous {
                 if strength.density != b.strength.density && changed(Feature::SparseArea) =>
             {
                 "Area and density"
-            }
-            Feature::ConnectedInfill if strength.infill_connections != b.strength.infill_connections => {
-                "Turn length limit"
             }
             Feature::ConnectedInfill if changed(Feature::Infill) => "Clipped strokes",
             Feature::ConnectedInfill if changed(Feature::SparseArea) => "Sparse area",
@@ -598,7 +550,7 @@ fn flow_range(values: impl Iterator<Item = i64> + Clone) -> String {
 /// an object, which the rest of the plan has, too.
 fn without_run(r: &Report, b: &Branch, id: LayerId) -> &'static str {
     match r.run.layer_output(&b.regions, id) {
-        Some(regions) if b.is_native() && regions.is_empty() => {
+        Some(regions) if regions.is_empty() => {
             "The object is empty at this layer, so Studio deletes it."
         }
         _ => "No stage ran for this layer.",
@@ -786,12 +738,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         }
         Feature::SliceClosing => {
             let regions = r.run.layer_output(&b.regions, id).unwrap();
-            let frame = match r.plan.planning.section_xy {
-                slicer::SectionXY::Direct => "Mesh origin",
-                slicer::SectionXY::Centered => "Mesh center",
-            };
             info = info
-                .child(prop_row("XY origin", frame))
                 .child(prop_row("Cut inputs", e.input.short()))
                 .child(prop_row("Regions", regions.fingerprint().short()))
                 .child(hint("Closing and simplification retain cut detail on a 10 nm grid. The viewport shows the projection to 1 µm."));
@@ -861,8 +808,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
                 "Clipped strokes",
                 format!("{} · {}", clips.segments.len(), clips.fingerprint().short()),
             ));
-            if b.strength.infill_connections != slicer::InfillConnections::Separate
-                && !clips.segments.is_empty()
+            if !clips.segments.is_empty()
                 && walk.is_none_or(|raw| raw.paths.turns > 0)
             {
                 for source in [Feature::SparseArea, Feature::Walls] {
@@ -881,7 +827,6 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
             if f == Feature::TopSkin
-                && r.plan.planning.routing == slicer::Routing::Studio
                 && let Some(top) = &b.top_raster
             {
                 let rows = r.run.layer_output(&top.rows, id).unwrap();
@@ -1013,7 +958,6 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
             let (paths, _) = f.shell_paths(r, b, id).unwrap();
             if f == Feature::Concentric
-                && r.plan.planning.routing == slicer::Routing::Studio
                 && let Some(draft) = b
                     .solids
                     .draft
@@ -1185,10 +1129,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         Feature::TopGaps => "Gap starts and path ordering",
         Feature::GapAreas => "Variable width paths",
         Feature::GapAxes => "Gap length filter",
-        Feature::GapPaths if r.plan.planning.routing == slicer::Routing::Studio => {
-            "Coverage, wall contact, loop starts and Studio routing anchors"
-        }
-        Feature::GapPaths => "Gap coverage, wall contact and loop starts",
+        Feature::GapPaths => "Coverage, wall contact, loop starts and Studio routing anchors",
         Feature::GapCoverage => "After gaps",
         Feature::GapInterior => "Infill overlap and shell geometry",
         Feature::GapStarts => "Ordering and contact checks",
@@ -1200,22 +1141,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         Feature::NarrowArea => "Narrow strokes and remaining skins",
         Feature::NarrowStrokes => "Solid strokes",
         Feature::BottomRows => "Monotonic bottom turns",
-        Feature::Concentric if r.plan.planning.routing == slicer::Routing::Studio => {
-            "Solid continuity and path order"
-        }
-        Feature::Concentric => "Solid continuity",
+        Feature::Concentric => "Solid continuity and path order",
         Feature::SolidContinuity => "Shell seams",
         Feature::SolidPaths if b.solids.detect_floating => "Plate and segment speeds",
         Feature::SolidPaths => "Order paths and support checks",
         Feature::TopArea => "Top skin",
         Feature::BottomArea => "Bottom skin",
-        Feature::SparseArea if b.strength.infill_connections == slicer::InfillConnections::Separate => "Clipped infill",
         Feature::SparseArea => "Clipping and connections",
         Feature::Infill => "Connect infill",
         Feature::InternalSpan => "Internal bridge lines",
         Feature::ExternalSpan => "External bridge lines",
         Feature::ExternalBridge | Feature::InternalBridge => "Order paths",
-        Feature::Walls if b.strength.infill_connections == slicer::InfillConnections::Separate => "Wall starts and ordering",
         Feature::Walls => "Wall starts, connections and ordering",
         Feature::ConnectedInfill if b.bridges.is_some() => "Land bridges and order paths",
         Feature::TopSkin if b.top_raster.is_some() => "Top spacing links, residual coverage and path order",
@@ -1273,23 +1209,6 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
         Nozzle { obstacle } => format!("{part} · nozzle may go through {}", name(obstacle)),
     }
-}
-
-/// Why Studio's algorithms do not make the paths, with the object if there are others.
-pub(super) fn obstacle_text(o: slicer::Obstacle, plate: &mesh::Plate) -> String {
-    let others = plate.objects().iter().filter(|other| other.visible).count() > 1;
-    match plate.get(o.object).filter(|_| others) {
-        Some(object) => format!("{} ({})", o.reason, object.name),
-        None => o.reason.to_owned(),
-    }
-}
-
-/// The settings that ask for what only Studio's algorithms do.
-fn need_studio(r: &Report) -> Vec<String> {
-    let options: Vec<_> = r.plan.branches.iter().map(|b| r.options(b)).collect();
-    let keys = profiles::OptionKey::ALL.into_iter();
-    let keys = keys.filter(|key| options.iter().any(|o| key.needs_studio(o))).map(setting_name);
-    keys.chain(r.plan.planning.needs_studio()).collect()
 }
 
 impl Slicer {
@@ -1435,15 +1354,6 @@ impl Slicer {
                 .text_color(rgb(WARN)),
             );
         }
-        if let Some(obstacle) = r.plan.obstacle {
-            let why = obstacle_text(obstacle, &self.plate);
-            panel = panel.child(hint(format!("Not planned with Studio's algorithms · {why}")));
-            let ignored = need_studio(r);
-            if !ignored.is_empty() {
-                let ignored = format!("No effect without them · {}", ignored.join(" · "));
-                panel = panel.child(hint(ignored).text_color(rgb(WARN)));
-            }
-        }
         if self.slices_current() && !running && r.x1c_viewer_tags().is_some() {
             panel = panel.child(self.export_panel(r, cx));
         }
@@ -1532,12 +1442,6 @@ impl Slicer {
                     d.child(prop_row(
                         "Below cooling target",
                         format!("{:.3} s", layer.shortfall_ms as f64 / 1000.),
-                    ))
-                })
-                .when(layer.dwell_ms > 0, |d| {
-                    d.child(prop_row(
-                        "Cooling wait",
-                        format!("{:.3} s", layer.dwell_ms as f64 / 1000.),
                     ))
                 })
                 .child(div().h_px().bg(rgb(PANEL_BORDER)));
@@ -1748,9 +1652,6 @@ impl Slicer {
             }
             Some(key) => panel
                 .child(stage_detail(r, b, key, LayerId(self.top_layer), self.slices.previous.as_ref()))
-                .when(key == Selection::RouteCandidates, |panel| {
-                    panel.child(self.route_picker(r, b, cx))
-                })
                 .when(
                     matches!(
                         key,
@@ -1802,74 +1703,6 @@ impl Slicer {
         }
     }
 
-    fn route_picker(&self, r: &Report, b: &Branch, cx: &mut Context<Self>) -> Div {
-        let layer = LayerId(self.top_layer);
-        let visits = r.run.output(&r.plan.schedule).unwrap();
-        let slot = r.plan.branches.iter().position(|o| o.id == b.id).unwrap();
-        let Some(i) = r
-            .plan
-            .planning
-            .sequence
-            .index_of(visits, slicer::Visit { slot, layer })
-        else {
-            return hint("No visit on this layer.");
-        };
-        let routes = r
-            .run
-            .layer_output(b.route_candidates.as_ref().unwrap(), layer)
-            .unwrap();
-        let selected = r
-            .run
-            .output(r.plan.route_selection.as_ref().unwrap())
-            .unwrap();
-        let winner = selected.decisions[i].candidate;
-        let n = routes.costs.len();
-        let index = self.route_index.filter(|&j| j < n).unwrap_or(winner);
-        let cost = routes.costs[index];
-        let xy =
-            |[x, y]: slicer::Point| format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.);
-        let label = if index == winner { " · selected" } else { "" };
-        let info = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(step_button("prev-route", "‹", n > 1).on_click(cx.listener(
-                        move |s, _, _, cx| {
-                            s.route_index = Some((index + n - 1) % n);
-                            cx.notify();
-                        },
-                    )))
-                    .child(format!("Route {} / {n}{label}", index + 1))
-                    .child(step_button("next-route", "›", n > 1).on_click(cx.listener(
-                        move |s, _, _, cx| {
-                            s.route_index = Some((index + 1) % n);
-                            cx.notify();
-                        },
-                    ))),
-            )
-            .child(prop_row("Order", route_kind(routes.kinds[index])))
-            .child(prop_row("Local entry", xy(cost.entry)))
-            .child(prop_row("Local exit", xy(cost.exit)))
-            .child(prop_row(
-                "Internal XY",
-                format!("{:.3} mm", cost.internal_nm as f64 / 1e6),
-            ));
-        walls::local_order(info, &r.plate.objects[slot], layer, &routes.orders[index])
-    }
-}
-
-fn route_kind(kind: slicer::RouteKind) -> &'static str {
-    match kind {
-        slicer::RouteKind::Baseline => "Original",
-        slicer::RouteKind::Endpoints => "Alternate endpoints",
-        slicer::RouteKind::Islands => "Whole islands",
-    }
 }
 
 /// Where the value of a setting without a number is from.
@@ -1940,10 +1773,6 @@ fn setting_sources(
                 ),
             ];
         }
-        Order | RouteCandidates => {
-            return vec![format!("Routing · {:?}", report.plan.planning.routing)];
-        }
-        SelectRoutes => return vec![format!("Sequence · {:?}", report.plan.planning.sequence)],
         Other => return vec![],
         _ => {}
     }
@@ -1963,7 +1792,7 @@ fn setting_sources(
             format!("{} {} · {source}", switch.label(), switch.value(&options.planning))
         })
         .collect();
-    if key == Transfers && report.plan.transfer_policy.is_some() && report.plan.planning.hop.height_um > 0 {
+    if key == Transfers && report.plan.planning.hop.height_um > 0 {
         let source = if job.overrides.hop_strategy.is_some() {
             "Job override"
         } else {
@@ -1971,24 +1800,14 @@ fn setting_sources(
         };
         lines.push(format!("Lift strategy · {source}"));
     }
-    if key == WipePaths {
-        let source = if job.overrides.wipe.is_some() {
-            "Job override"
-        } else {
-            "Tool and filament"
-        };
-        lines.push(format!("Wipe enabled · {source}"));
-    }
-    if matches!(key, InfillCrossings | InfillLinks | RetractGaps)
-        || (key == Retraction && report.plan.transfer_policy.is_none())
-    {
+    if matches!(key, InfillCrossings | InfillLinks | RetractGaps) {
         let source = if job.overrides.reduce_infill_retraction.is_some() {
             "Job override"
         } else {
             "Process and filament"
         };
         lines.push(format!("Reduce infill retraction · {source}"));
-        if matches!(key, Retraction | RetractGaps) {
+        if key == RetractGaps {
             let source = if job.overrides.retract_on_layer_change.is_some() {
                 "Job override"
             } else {
@@ -2049,15 +1868,6 @@ fn setting_sources(
         lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
         lines.extend(profile.warnings.iter().cloned());
     }
-    let mut bead_source = None;
-    if inputs.bead {
-        let source = if job.overrides.bead_shape.is_some() {
-            "Job override"
-        } else {
-            "Process default"
-        };
-        bead_source = Some(format!("{:?} bead · {source}", options.planning.bead_shape));
-    }
     for field in inputs.numeric {
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
@@ -2078,7 +1888,6 @@ fn setting_sources(
             profiles::OptionKey::GapFilter => b.overrides.filter_out_gap_fill_um.is_some(),
             profiles::OptionKey::SparsePattern => b.overrides.sparse_pattern.is_some(),
             profiles::OptionKey::InfillDirection => b.overrides.infill_degrees.is_some(),
-            profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
             profiles::OptionKey::WallSeam => b.overrides.seam.is_some(),
             profiles::OptionKey::SliceClosingRadius => b.overrides.slice_closing_radius_um.is_some(),
             profiles::OptionKey::SeamsAvoidOverhangs => {
@@ -2086,9 +1895,9 @@ fn setting_sources(
             }
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),
-            BridgeAngle => b.is_native() && b.overrides.bridge_angle_degrees.is_some(),
-            BridgeFlow => b.is_native() && b.overrides.bridge_flow_permille.is_some(),
-            ThickBridges => b.is_native() && b.overrides.thick_bridges.is_some(),
+            BridgeAngle => b.overrides.bridge_angle_degrees.is_some(),
+            BridgeFlow => b.overrides.bridge_flow_permille.is_some(),
+            ThickBridges => b.overrides.thick_bridges.is_some(),
             _ => false,
         };
         let source = if local {
@@ -2101,13 +1910,11 @@ fn setting_sources(
     }
     if matches!(key, WallStarts | Geometry(Feature::GapStarts)) {
         let direction = match report.plan.planning.loop_direction {
-            slicer::LoopDirection::Source => "Original winding",
             slicer::LoopDirection::Clockwise => "Clockwise",
             slicer::LoopDirection::CounterClockwise => "Counterclockwise",
         };
         lines.push(format!("Closed loops · {direction} · {}", job.process.name));
     }
-    lines.extend(bead_source);
     lines
 }
 
@@ -2237,7 +2044,6 @@ fn stage_detail(
             | Selection::BridgeAreas
             | Selection::BridgeDraft
             | Selection::Order
-            | Selection::RouteCandidates
             | Selection::LocalTops
             | Selection::InfillCrossings
             | Selection::InfillLinks
@@ -2648,84 +2454,10 @@ fn stage_detail(
                 .child(prop_row("Eligible", group_thousands(links.eligible.len())))
                 .child(hint("Only matching same-object, same-layer fill moves skip retraction after placement. Short moves use the ordinary travel threshold."));
         }
-        Selection::RouteCandidates => {
-            let routes = r
-                .run
-                .layer_output(b.route_candidates.as_ref().unwrap(), layer)
-                .unwrap();
-            info = info.child(prop_row("Local routes", routes.costs.len().to_string()));
-            if let Some(tree) = b
-                .wall_nesting
-                .as_ref()
-                .and_then(|p| r.run.layer_output(p, layer))
-            {
-                info = info
-                    .child(prop_row("Wall islands", tree.roots.len().to_string()))
-                    .child(prop_row("Hole loops", tree.holes().to_string()));
-            }
-            info = info.child(hint("Route 1 keeps the original endpoints. Browsing alternatives leaves the print unchanged."));
-        }
-        Selection::SelectRoutes => {
-            let selected = r
-                .run
-                .output(r.plan.route_selection.as_ref().unwrap())
-                .unwrap();
-            let mm = |n: u128| format!("{:.3} mm", n as f64 / 1e6);
-            info = info
-                .child(prop_row("Baseline XY", mm(selected.baseline_nm)))
-                .child(prop_row("Selected XY", mm(selected.total_nm())))
-                .child(prop_row(
-                    "Plate saving",
-                    mm(selected.baseline_nm - selected.total_nm()),
-                ));
-            let slot = r.plan.branches.iter().position(|o| o.id == b.id).unwrap();
-            let Some(i) = r
-                .plan
-                .planning
-                .sequence
-                .index_of(visits, slicer::Visit { slot, layer })
-            else {
-                return info.child(hint("No visit on this layer."));
-            };
-            let decision = selected.decisions[i];
-            let routes = r
-                .run
-                .layer_output(b.route_candidates.as_ref().unwrap(), layer)
-                .unwrap();
-            let cost = routes.costs[decision.candidate];
-            let minimum = routes.costs.iter().map(|c| c.internal_nm).min().unwrap();
-            let outgoing = selected.decisions.get(i + 1).map_or(0, |d| d.incoming_nm);
-            info = info
-                .child(prop_row("Visit", format!("{} / {}", i + 1, visits.len())))
-                .child(prop_row(
-                    "Selected route",
-                    format!("{} / {}", decision.candidate + 1, routes.costs.len()),
-                ))
-                .child(prop_row("Order", route_kind(routes.kinds[decision.candidate])))
-                .child(prop_row(
-                    "Incoming XY",
-                    mm(u128::from(decision.incoming_nm)),
-                ))
-                .child(prop_row("Within visit", mm(u128::from(cost.internal_nm))))
-                .child(prop_row("Outgoing XY", mm(u128::from(outgoing))))
-                .child(prop_row("Through this visit", mm(decision.cumulative_nm)));
-            info = info.child(hint(if cost.internal_nm > minimum {
-                format!("This route spends {} more inside the visit to shorten links to neighbouring visits.", mm(u128::from(cost.internal_nm - minimum)))
-            } else {
-                "This route also has the shortest internal gaps among the candidates.".into()
-            }));
-            info = walls::order(info, &r.machine.print, b.id, layer);
-        }
         Selection::Order => {
             let paths = r.run.layer_output(&b.order, layer).unwrap();
             info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
-            if b.route_candidates.is_some() {
-                info = info.child(hint("This is the baseline. Open Local routes to inspect alternative entries and exits."));
-                let part = r.plate.objects.iter().find(|o| o.id == b.id).unwrap();
-                info = walls::local_order(info, part, layer, paths);
-            } else {
-                info = walls::order(info, &r.machine.print, b.id, layer);
-            }
+            info = walls::order(info, &r.machine.print, b.id, layer);
             let solids = r.run.layer_output(&b.solids.seamed, layer).unwrap();
             if solids.paths.len() > 1 {
                 let (before, after) = solid_gaps_mm(solids, paths);
@@ -2790,7 +2522,7 @@ fn stage_detail(
         Selection::RetractGaps => {
             let choices = r
                 .run
-                .output(&r.plan.transfer_policy.as_ref().unwrap().decisions)
+                .output(&r.plan.transfer_policy.decisions)
                 .unwrap();
             for (name, decision) in [
                 ("Retract", slicer::RetractionDecision::Retract),
@@ -2805,62 +2537,12 @@ fn stage_detail(
             }
             info = info.child(hint("Uses the original gap before wiping or lifting."));
         }
-        Selection::Crossings => {
-            let policy = r.plan.transfer_policy.as_ref().unwrap();
-            let crossings = r.run.output(policy.crossings.as_ref().unwrap()).unwrap();
-            for (name, choice) in [
-                ("Clear", slicer::Crossing::Clear),
-                ("Overhang", slicer::Crossing::Overhang),
-                ("Skipped", slicer::Crossing::Skipped),
-            ] {
-                info = info.child(prop_row(
-                    name,
-                    group_thousands(crossings.iter().filter(|&&c| c == choice).count()),
-                ));
-            }
-            info = info.child(hint(
-                "For same-layer retractions, Auto checks the original gap up to the 3° climb distance and 0.4 mm below departure. The lift starts after wiping.",
-            ));
-        }
-        Selection::WipePaths => {
-            let paths = r
-                .run
-                .output(r.plan.transfer_policy.as_ref().unwrap().wipes.as_ref().unwrap())
-                .unwrap();
-            info = info
-                .child(prop_row(
-                    "Wiped gaps",
-                    group_thousands(paths.iter().filter(|p| !p.is_empty()).count()),
-                ))
-                .child(hint(
-                    "Follows the wall from its seam when the first bead supports the departure. Other strokes wipe backward.",
-                ));
-        }
-        Selection::WipeLimits => {
-            let rates = r.run.output(&r.plan.feature_speed).unwrap();
-            let capped = r
-                .machine
-                .retraction
-                .wipes
-                .iter()
-                .filter(|w| r.machine.speed[w.index].actual_mm_s < rates[w.index].actual_mm_s)
-                .count();
-            info = info
-                .child(prop_row("Capped wipe moves", group_thousands(capped)))
-                .child(hint(
-                    "Wipe speed respects the retraction and extruder speed limits.",
-                ));
-        }
         Selection::CheckTravel => {
             let audit = r.transfer_audit().unwrap();
             info = info
                 .child(prop_row("Checked gaps", group_thousands(audit.gaps)))
                 .child(prop_row("Pairs", group_thousands(audit.pairs)))
                 .child(prop_row("Wipes", group_thousands(audit.wipes)))
-                .child(prop_row(
-                    "Forward wall wipes",
-                    group_thousands(audit.loop_wipes),
-                ))
                 .child(prop_row("Issues", group_thousands(audit.issues.len())));
             for issue in &audit.issues {
                 info = info.child(hint(issue.message.clone()).text_color(rgb(WARN)));
@@ -2936,24 +2618,6 @@ fn stage_detail(
                     filament.usage.fingerprint().short(),
                 ));
         }
-        Selection::Overhangs => {
-            let ids = r.run.output(&r.plan.overhangs).unwrap();
-            let mm: f64 = ids
-                .iter()
-                .map(|w| r.machine.extrusion.deposits[w.index].length_mm)
-                .sum();
-            let count = |band| group_thousands(ids.iter().filter(|w| w.band == band).count());
-            let partial = ids
-                .iter()
-                .filter(|w| matches!(w.band, slicer::WallBand::Partial(_)))
-                .count();
-            info = info
-                .child(prop_row("Partial wall moves",group_thousands(partial)))
-                .child(prop_row("Straight spans",count(slicer::WallBand::Span)))
-                .child(prop_row("Unsupported wall moves",count(slicer::WallBand::Unsupported)))
-                .child(prop_row("Path length",format!("{mm:.2} mm")))
-                .child(hint("Speed uses the local support class in print order. Only straight gaps with two landings may use the bridge speed."));
-        }
         Selection::Speed => {
             info = info
                 .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
@@ -3024,16 +2688,8 @@ fn stage_detail(
                     group_thousands(lines.fixed.len()),
                 ));
         }
-        Selection::ExposedTops => {
-            let surface = r
-                .run
-                .output(r.plan.acceleration.as_ref().unwrap().exposed.as_ref().unwrap())
-                .unwrap();
-            info=info.child(prop_row("Exposed strokes",group_thousands(surface.len())))
-                .child(hint("A top-fill stroke uses surface acceleration if any of its centerline is exposed to air on the next layer."));
-        }
         Selection::Acceleration => {
-            let a = r.run.output(&r.plan.acceleration.as_ref().unwrap().plan).unwrap();
+            let a = r.run.output(r.plan.acceleration.as_ref().unwrap()).unwrap();
             info = info
                 .child(prop_row("Approach", format!("{} mm/s²", a.approach_mm_s2)))
                 .child(prop_row("XYZ moves", group_thousands(a.mm_s2.len())))
@@ -3057,11 +2713,8 @@ fn stage_detail(
                 ))
                 .child(prop_row("Moves", group_thousands(r.machine.limits.len())));
         }
-        Selection::Kinematics | Selection::Slowdown => {
-            let nominal = r.plan.nominal.as_ref().and_then(|port| r.run.output(port));
-            let motion = nominal
-                .filter(|_| key == Selection::Kinematics)
-                .unwrap_or(&r.machine.kinematics);
+        Selection::Kinematics => {
+            let motion = &r.machine.kinematics;
             info = info
                 .child(prop_row("XYZ time", duration(motion.totals.seconds)))
                 .child(prop_row(
@@ -3075,34 +2728,16 @@ fn stage_detail(
                 .child(prop_row(
                     "Moves below feed ceiling",
                     group_thousands(motion.acceleration_limited),
-                ));
-            if let Some(nominal) = nominal.filter(|_| key == Selection::Slowdown) {
-                info = info
-                    .child(prop_row("Nominal XYZ time", duration(nominal.totals.seconds)))
-                    .child(prop_row(
-                        "Slowed extrusions",
-                        group_thousands(motion.slowed_moves),
-                    ))
-                    .child(prop_row("Layer waits", group_thousands(motion.waits.len())))
-                    .child(prop_row(
-                        "Below cooling target",
-                        group_thousands(r.cooling.controls.iter().filter(|c| c.shortfall_ms > 0).count()),
-                    ));
-            }
-            if motion.fingerprint() == r.machine.kinematics.fingerprint() {
-                info = info
-                    .child(prop_row(
-                        "Highest move average",
-                        format!("{:.2} mm/s", r.run.value.peaks.average_mm_s),
-                    ))
-                    .child(prop_row(
-                        "Peak flow",
-                        format!("{:.2} mm³/s", r.run.value.peaks.flow_mm3_s),
-                    ))
-                    .child(hint("Compare Req. speed and Avg. speed on the same scale."));
-            } else {
-                info = info.child(hint("Before cooling · viewport shows final motion."));
-            }
+                ))
+                .child(prop_row(
+                    "Highest move average",
+                    format!("{:.2} mm/s", r.run.value.peaks.average_mm_s),
+                ))
+                .child(prop_row(
+                    "Peak flow",
+                    format!("{:.2} mm³/s", r.run.value.peaks.flow_mm3_s),
+                ))
+                .child(hint("Compare Req. speed and Avg. speed on the same scale."));
         }
         Selection::Thermal => {
             info = info
@@ -3115,13 +2750,7 @@ fn stage_detail(
             info = info.child(prop_row("Layer visits", group_thousands(r.layer_times.len())));
             if let Some(t) = run_of(r, Some(b.id), layer).map(|i| &r.layer_times[i]) {
                 let done = t.duration_ms as f64 / 1000.;
-                info = info.child(match t.nominal_ms {
-                    Some(ms) => prop_row(
-                        "Nominal → final",
-                        format!("{:.3} → {done:.3} s", ms as f64 / 1000.),
-                    ),
-                    None => prop_row("After Studio’s cooling", format!("{done:.3} s")),
-                });
+                info = info.child(prop_row("After Studio’s cooling", format!("{done:.3} s")));
             }
         }
         Selection::Cooling => {
@@ -3130,15 +2759,7 @@ fn stage_detail(
                     "Layer visits",
                     group_thousands(r.cooling.controls.len()),
                 ))
-                .child(prop_row(
-                    "Cooling waits",
-                    format!("{:.3} s", r.machine.kinematics.waiting_seconds()),
-                ))
-                .child(hint(if r.plan.studio.is_some() {
-                    "Fan speed follows Studio's layer time after the slowdown. Select Part fan for each layer."
-                } else {
-                    "Fan speed follows layer time before slowdown and waits."
-                }));
+                .child(hint("Fan speed follows Studio's layer time after the slowdown. Select Part fan for each layer."));
         }
         Selection::Lifecycle => {
             let life = r.run.output(&r.plan.lifecycle).unwrap();
@@ -3185,9 +2806,9 @@ fn stage_detail(
         Selection::Islands => {
             let a = r
                 .run
-                .layer_output(&b.support.as_ref().unwrap().islands, layer)
+                .layer_output(&b.support.islands, layer)
                 .unwrap();
-            let limit = r.plan.planning.support_check.unwrap().max_cantilever_um;
+            let limit = slicer::SupportSettings::default().max_cantilever_um;
             info = info
                 .child(prop_row("Material regions", a.regions.to_string()))
                 .child(prop_row("Missing regions", a.missing.len().to_string()))
@@ -3249,7 +2870,6 @@ fn stage_detail(
             info = info
                 .child(prop_row("Motion", duration(time.motion_seconds)))
                 .child(prop_row("Retract and prime", duration(time.retraction_seconds)))
-                .child(prop_row("Cooling waits", format!("{:.3} s", time.cooling_seconds)))
                 .child(prop_row("Total", duration(time.seconds())))
                 .child(hint(
                     "Includes XYZ acceleration. Excludes heating, homing and machine overhead.",
@@ -3332,12 +2952,9 @@ fn stage_detail(
                     format!("{} min", first.remaining_minutes),
                 ));
             }
-            let whole = r.plan.composition.as_ref().is_some_and(|plan| plan.time.is_some());
-            info = info.child(hint(if whole {
-                "Studio's estimate of the whole listing, with heating, leveling and printer scripts."
-            } else {
-                "Includes model motion, retractions and cooling waits. Heating, leveling and printer scripts are untimed."
-            }));
+            info = info.child(hint(
+                "Studio's estimate of the whole listing, with heating, leveling and printer scripts.",
+            ));
         }
         Selection::ViewerTags => {
             let tags = r.x1c_viewer_tags().unwrap();
@@ -3349,15 +2966,9 @@ fn stage_detail(
                 ))
                 .child(prop_row("Feature labels", group_thousands(tags.features)))
                 .child(prop_row("Line widths", group_thousands(tags.widths)));
-            info = if r.plan.studio.is_some() {
-                info.child(prop_row("Arcs", group_thousands(tags.arcs))).child(hint(
-                    "Counted in the written listing, without the commands of the printer’s own scripts.",
-                ))
-            } else {
-                info.child(hint(
-                    "Reader comments use the first deposit on each layer, excluding travel lifts.",
-                ))
-            };
+            info = info.child(prop_row("Arcs", group_thousands(tags.arcs))).child(hint(
+                "Counted in the written listing, without the commands of the printer’s own scripts.",
+            ));
         }
         Selection::HookSchedule => {
             let plan = r.plan.composition.as_ref().unwrap();
@@ -3370,11 +2981,7 @@ fn stage_detail(
             for (kind, count) in counts {
                 info = info.child(prop_row(kind.name(), group_thousands(count)));
             }
-            info = info.child(hint(if plan.time.is_some() {
-                "Layer changes precede travel. Time-lapse comes before the paths of a layer."
-            } else {
-                "Layer changes precede travel. Time-lapse follows each completed layer."
-            }));
+            info = info.child(hint("Layer changes precede travel. Time-lapse comes before the paths of a layer."));
         }
         Selection::PrinterCommands => {
             let plan = r.plan.composition.as_ref().unwrap();
@@ -3389,11 +2996,7 @@ fn stage_detail(
             info = info
                 .child(prop_row("Kept job events", composed.retained_events.len().to_string()))
                 .child(prop_row("Vendor lines", group_thousands(r.gcode.procedure_lines().count())))
-                .child(hint(if plan.time.is_some() {
-                    "The printer scripts handle heating, homing, purge and shutdown. The way to the first path is Studio's, with the Z hop of the profile."
-                } else {
-                    "The printer scripts handle heating, homing, purge and shutdown. Positioning lifts above the first path before XY travel, then lowers and restores any retraction."
-                }));
+                .child(hint("The printer scripts handle heating, homing, purge and shutdown. The way to the first path is Studio's, with the Z hop of the profile."));
             for issue in &composed.diagnostics {
                 info = info.child(hint(issue.clone()).text_color(rgb(WARN)));
             }
@@ -3551,7 +3154,6 @@ mod tests {
     fn footprint_inspection_tracks_submicrometre_changes_only_at_contact() {
         let engine = slicer::Slicer::default();
         let mut options = slicer::Planning {
-            classic: Some(Default::default()),
             slice_closing_radius_um: 49,
             elephant_foot_um: 100,
             ..Default::default()
@@ -3651,30 +3253,12 @@ mod tests {
         let engine = slicer::Slicer::default();
         let mut plate = Plate::default();
         let id = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
-        let mut registry = profiles::Registry::native();
+        let registry = profiles::Registry::native();
         let mut job = registry.initial_job();
-        // These cards are those of our older algorithms, with the settings that they had by default.
-        let ours = slicer::Planning::default();
-        let process = &mut registry.processes.get_mut(&job.process).unwrap().data;
-        *process = profiles::ProcessProfile {
-            slice_closing_radius_um: ours.slice_closing_radius_um,
-            bridges: ours.bridges,
-            vertical_shell: ours.vertical_shell,
-            classic: ours.classic,
-            surfaces: ours.surfaces,
-            bead_shape: ours.bead_shape,
-            wall_resolution: ours.wall_resolution,
-            seam: ours.seam,
-            routing: ours.routing,
-            loop_direction: ours.loop_direction,
-            seam_gap: profiles::SeamGap::None,
-            ..Default::default()
-        };
         let overrides = HashMap::from([(
             id,
             slicer::Overrides {
                 walls: Some(3),
-                infill_connections: Some(slicer::InfillConnections::Separate),
                 ..Default::default()
             },
         )]);
@@ -3694,32 +3278,25 @@ mod tests {
         let report = build(&after);
         let history = Previous::capture(Some(&prior), &report);
         let b = &report.plan.branches[0];
-        assert_eq!(
-            history.compare(&report, b, Feature::Walls, LayerId(2)).unwrap().1,
-            "Wall width"
-        );
-        let labels = setting_sources(Selection::Geometry(Feature::Walls), b, 2, &job, &after, &report);
-        assert!(labels[0].contains("Object override"));
-        assert!(labels[1].contains("Job override"));
-        assert!(labels[2].contains("Standard"));
-        assert!(labels.last().unwrap().contains("Rectangular bead"));
-        let starts = setting_sources(Selection::WallStarts, b, 2, &job, &after, &report);
-        assert!(starts[0].starts_with("Wall seam Rear · "));
-        assert!(starts[1].contains("Wall seam gap") && starts[1].contains("Job override"));
-        assert_eq!(
-            starts[2],
-            format!("Closed loops · Original winding · {}", job.process.name)
-        );
-        let order = setting_sources(Selection::Order, b, 2, &job, &after, &report);
-        assert_eq!(order, ["Routing · Shorter"]);
-        let labels = setting_sources(
-            Selection::Geometry(Feature::ConnectedInfill), b, 2, &job, &after, &report,
-        );
-        assert_eq!(labels.len(), 1);
-        assert!(labels[0].contains("Object override"));
-        let inputs = &b.connected_infill.node.inputs;
-        assert_eq!(inputs.len(), 1);
-        assert_eq!(inputs[0].id, b.infill.node.id);
+        assert_eq!(history.compare(&report, b, Feature::Walls, LayerId(2)).unwrap().1, "Outer wall width");
+        let walls = b.studio_stages.iter().position(|stage| stage.name == "Classic walls").unwrap();
+        let sources = |card| setting_sources(card, b, 2, &job, &after, &report);
+        let process = &job.process.name;
+        let labels = sources(Selection::Studio(walls));
+        for line in [
+            "Wall loops 3 · Object override".to_owned(),
+            "Outer wall width 0.420 mm · Job override".to_owned(),
+            format!("Inner wall width 0.450 mm · {process}"),
+        ] {
+            assert!(labels.contains(&line), "{labels:?}");
+        }
+        let order = sources(Selection::StudioOrder);
+        for line in [
+            "Wall seam gap (0 = closed) 0.060 mm · Job override".to_owned(),
+            format!("Loop direction counterclockwise · {process}"),
+        ] {
+            assert!(order.contains(&line), "{order:?}");
+        }
     }
 
     #[test]
@@ -3748,7 +3325,8 @@ mod tests {
         assert_eq!(b.id, before.plan.branches[1].id);
         for id in [LayerId(4), LayerId(5)] {
             let (prior, reason) = history.compare(&after, b, Feature::Infill, id).unwrap();
-            assert_eq!(reason, "Density");
+            // The other object is gone, and a brim could have been around both.
+            assert_eq!(reason, "Sparse infill, Brims");
             assert_eq!(prior, before.plate.objects[1].infill[id.0].fingerprint());
             assert_ne!(prior, after.plate.objects[0].infill[id.0].fingerprint());
             let (prior, reason) = history.compare(&after, b, Feature::Walls, id).unwrap();
@@ -3756,6 +3334,7 @@ mod tests {
             assert_eq!(prior, after.plate.objects[0].walls[id.0].fingerprint());
         }
         assert!(history.compare(&after, b, Feature::Infill, LayerId(10)).is_none());
+        let before = preview(&plate, Strength::default());
         let deeper = preview(
             &plate,
             Strength {
@@ -3765,14 +3344,19 @@ mod tests {
         );
         let history = Previous::capture(Some(&before), &deeper);
         let b = &deeper.plan.branches[0];
-        for (f, expected) in [
-            (Feature::TopMask, "Top layers"),
-            (Feature::BottomMask, "None"),
-            (Feature::TopArea, "Top mask"),
-            (Feature::TopSkin, "Top area"),
-            (Feature::Infill, "Sparse area"),
-        ] {
-            assert_eq!(history.compare(&deeper, b, f, LayerId(6)).unwrap().1, expected);
+        let reasons = |f| -> Vec<_> {
+            let all = (0..10).map(|i| history.compare(&deeper, b, f, LayerId(i)).unwrap());
+            all.enumerate()
+                .filter(|(i, (prior, _))| digest(&deeper, b, f, LayerId(*i)) != *prior)
+                .map(|(i, (_, reason))| (i, reason))
+                .collect()
+        };
+        for f in [Feature::TopMask, Feature::BottomMask, Feature::TopArea, Feature::TopSkin] {
+            assert_eq!(reasons(f), [], "{f:?}");
+        }
+        // The bridge below the tops and the area of the infill begin one layer deeper.
+        for f in [Feature::SparseArea, Feature::Infill] {
+            assert_eq!(reasons(f), [5, 6].map(|i| (i, "Top layers".to_owned())), "{f:?}");
         }
     }
 }

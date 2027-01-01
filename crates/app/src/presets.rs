@@ -75,11 +75,10 @@ impl Profiles {
     }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
-        // Travel and annotation style are job controls.
-        let prior = options.planning;
+        // The annotation style is a job control.
+        let gcode = options.planning.gcode;
         *options = resolved.options;
-        options.planning.travel = prior.travel;
-        options.planning.gcode = prior.gcode;
+        options.planning.gcode = gcode;
         self.resolved = Arc::new(resolved);
         self.job = job;
         Ok(())
@@ -589,7 +588,7 @@ impl Slicer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slicer::{GcodeStyle, Sequence, Travel};
+    use slicer::{GcodeStyle, Sequence};
 
     #[test]
     fn installed_x1c_selection_exports_only_the_current_preview() {
@@ -614,10 +613,7 @@ mod tests {
             .unwrap()
             .1;
         let mut options = state.resolved.options;
-        let mut selected = state.select(choice).unwrap();
-        if std::env::var_os("SLICER_TEST_SHORTER").is_some() {
-            selected.overrides.routing = Some(slicer::Routing::Shorter);
-        }
+        let selected = state.select(choice).unwrap();
         state.apply(selected, &mut options).unwrap();
         assert_eq!(options, state.resolved.options);
         let mut plate = mesh::Plate::new(options.bed_size);
@@ -676,9 +672,8 @@ mod tests {
             .add("block", mesh::Mesh::cuboid([0.; 3], [5., 5., 1.]))
             .unwrap();
         plate.get_mut(id).unwrap().offset = [190., 60.];
-        state.job.overrides.routing = Some(slicer::Routing::Scanlines);
+        state.job.overrides.wipe = Some(true);
         state.job.overrides.sequence = Some(Sequence::ByObject);
-        o.planning.travel = Travel::Lift;
         o.planning.gcode = GcodeStyle::Annotated;
         o.strength.walls = 7;
         state.job.overrides.capture(OptionKey::Walls, &o);
@@ -692,8 +687,7 @@ mod tests {
         assert_eq!(state.resolved.placement_warnings(&plate), 1);
         assert_eq!(o.bed_size, [180., 180.]);
         assert_eq!(o.strength.walls, 7);
-        assert_eq!(o.planning.routing, slicer::Routing::Scanlines);
-        assert_eq!(o.planning.travel, Travel::Lift);
+        assert!(o.planning.wipe.enabled);
         assert_eq!(o.planning.sequence, Sequence::ByObject);
         assert_eq!(o.planning.gcode, GcodeStyle::Annotated);
         state.close();

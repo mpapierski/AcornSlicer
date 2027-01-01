@@ -1,30 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Port of Bambu Studio v02.09.02.62, PerimeterGenerator::process_classic
 //! (938, 1130–1190, 1427–1447). See parent for attribution.
-use super::{Classic, ClassicSettings, Perimeters, Regions, inner_walls};
+use super::{Classic, Perimeters, Regions, inner_walls};
 use crate::{
+    ClassicSettings, TopOneWall,
     bead::Line,
     geometry::{self, FinePolygons, FineRegions},
     stages::Normalize,
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TopOneWall {
-    #[default]
-    Off,
-    All,
-    Topmost,
-}
-impl TopOneWall {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "not apply",
-            Self::All => "all top",
-            Self::Topmost => "topmost",
-        }
-    }
-}
 
 pub struct TopWallBranch {
     pub outer: LayerPort<Perimeters>,
