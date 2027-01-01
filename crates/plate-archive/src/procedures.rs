@@ -1,6 +1,6 @@
 //! Constrain the opaque part of the firmware program to the X1C 0.4 mm
-//! single-filament procedures measured in Studio 02.09.02.62. The independent
-//! scripts/check-x1c-plate.py comparison reproduces both digests.
+//! single-filament procedures measured in Studio 02.09.02.62.
+//! scripts/check-x1c-plate.py finds both digests in a listing of Studio.
 use pipeline::{Artifact, Port, Result, Stage};
 use sha2::{Digest, Sha256};
 use slicer::{Plan, procedures::HookKind, replay::VendorLine};
