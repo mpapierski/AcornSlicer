@@ -12,6 +12,8 @@ use std::sync::atomic::AtomicBool;
 mod architecture;
 #[path = "studio/clearance.rs"]
 mod clearance;
+#[path = "studio/edits.rs"]
+mod edits;
 #[path = "studio/exceptions.rs"]
 mod exceptions;
 #[path = "studio/preview.rs"]
@@ -20,6 +22,8 @@ mod preview;
 mod prints;
 #[path = "studio/shown.rs"]
 mod shown;
+#[path = "studio/whole.rs"]
+mod whole;
 use prints::{
     leaning, plan_for_x1_carbon, plan_with_templates, planning, plate_for_one_by_one, plate_with,
     plate_with_post, plate_with_several, standard, strength, table, table_of, x1_carbon,
