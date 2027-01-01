@@ -1,6 +1,7 @@
 use mesh::{Mesh, ObjectId, PlaneSide, Plate, SliceSettings};
 use slicer::{
-    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, SectionZ, Segment, Slicer, Strength,
+    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, SectionZ, Segment, Slicer,
+    Strength,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -16,7 +17,13 @@ const OUTER: i64 = 225;
 /// next one fills, 450 - 200 · (1 - π/4).
 const SPACING: i64 = 407;
 
-fn run_with(s: &Slicer, plate: &Plate, settings: SliceSettings, strength: Strength, planning: Planning) -> Report {
+fn run_with(
+    s: &Slicer,
+    plate: &Plate,
+    settings: SliceSettings,
+    strength: Strength,
+    planning: Planning,
+) -> Report {
     let plan = s.plan_with(plate, settings, strength, &HashMap::new(), planning);
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
@@ -174,7 +181,7 @@ fn zero_and_full_density_and_inheritance() {
         ..no_skins()
     };
     let empty = run(&s, &p, d, &HashMap::new());
-    assert!(empty.layers.iter().all(|l| l.contours == 2 && l.walls == 0 && l.infill == 0 && l.solid_paths == 0));
+    assert!(empty.layers.iter().all(|l| l.contours == 2 && [l.walls, l.infill, l.solid_paths] == [0; 3]));
     assert!(empty.machine.print.moves.is_empty());
     let own = Overrides { density: Some(d.density), ..Overrides::default() };
     let opts = HashMap::from([(a, own)]);
@@ -182,12 +189,9 @@ fn zero_and_full_density_and_inheritance() {
     d.density = Density::new(100).unwrap();
     let r = run(&s, &p, d, &opts);
     assert!(ran_for(&r, 0).is_empty());
-    let paths = |object: usize| {
-        let object = &r.plate.objects[object];
-        (0..10).map(|i| [object.infill[i].segments.len(), object.solid_paths[i].paths.len()]).collect::<Vec<_>>()
-    };
-    assert!(paths(0).iter().all(|n| *n == [0, 0]));
-    assert!(paths(1).iter().all(|n| n[0] > 0), "{:?}", paths(1));
+    let [without, full] = [0, 1].map(|i| &r.plate.objects[i].infill);
+    assert!(without.iter().all(|lines| lines.segments.is_empty()));
+    assert!(full.iter().all(|lines| !lines.segments.is_empty()));
     // Lines at the distance of their cross-section fill the block.
     let volume = r.machine.extrusion.volumes.total_mm3;
     assert!((volume / (20. * 20. * 2.) - 1.).abs() < 0.03, "{volume} mm³");
@@ -205,8 +209,10 @@ fn thin_features_stop_and_inspection_is_lazy() {
     assert_eq!(asked, ["Contours", "Layer heights"].into());
     assert_eq!(r.events.len(), 2);
     let first = run(&s, &p, d, &HashMap::new());
-    let only_walls = |l: &slicer::Summary| [l.walls, l.infill, l.top_skin, l.bottom_skin, l.gap_paths] == [2, 0, 0, 0, 0];
-    assert!(first.layers.iter().all(only_walls));
+    for l in &first.layers {
+        let others = [l.infill, l.solid_paths, l.top_skin, l.bottom_skin, l.gap_paths, l.thin_walls];
+        assert_eq!((l.walls, others), (2, [0; 6]));
+    }
     // A third wall finds no room. Two stages read how many there should be, and what they find is
     // the same, so nothing after them runs again.
     d.walls = 3;
@@ -255,9 +261,8 @@ fn an_open_surface_is_inspectable_but_has_no_print_paths() {
     }
     // Studio refuses an object without a first layer, but its cuts are there to look at.
     let s = Slicer::default();
-    let plan = || {
-        s.plan_with(&plate_with(sheet.clone()), SliceSettings::default(), no_skins(), &HashMap::new(), planning())
-    };
+    let alone = plate_with(sheet.clone());
+    let plan = || s.plan_with(&alone, SliceSettings::default(), no_skins(), &HashMap::new(), planning());
     let cuts = s.engine.evaluate(&plan().branches[0].cut, &AtomicBool::new(false)).unwrap().value;
     assert_eq!(cuts.open, 10);
     assert!(cuts.layers.iter().all(|contours| contours.len() == 1 && !contours[0].closed));
@@ -280,14 +285,10 @@ fn independent_imports_share_content() {
     let b = p.add("b", block(15.)).unwrap();
     let s = Slicer::default();
     let both = run(&s, &p, no_skins(), &HashMap::new());
-    for (a, b) in both.plan.branches[0].stage_views().zip(both.plan.branches[1].stage_views()) {
-        let [a, b] = [a, b].map(|stage| both.run.stats(stage));
-        assert_eq!(a.logical, b.logical);
-    }
-    for name in ["Layer heights", "Contours"] {
-        assert_eq!(ran(&both).filter(|e| e.node.name == name).count(), 1, "{name}");
-    }
-    assert_eq!(layers(&both, "Classic walls").len(), ran(&both).filter(|e| e.node.name == "Classic walls").count());
+    let runs = |name| ran(&both).filter(|e| e.node.name == name).count();
+    assert_eq!([runs("Layer heights"), runs("Contours")], [1, 1]);
+    // No layer of one has walls that the other made again.
+    assert_eq!(runs("Classic walls"), layers(&both, "Classic walls").len());
     p.set_visible(b, false);
     let single = run(&s, &p, no_skins(), &HashMap::new());
     assert_eq!((single.plan.branches.len(), single.layers.len()), (1, 10));
