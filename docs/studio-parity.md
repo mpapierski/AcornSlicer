@@ -19,10 +19,9 @@ lower a difference. The unit of progress is a ported algorithm.
 
 ## Scope
 
-**Fixtures.** 3DBenchy and the 106 frozen controls of the
-[cross-model validation](x1c-validation.md#protocol). Each has a Studio
-listing with a recorded digest. Models that trip one of our geometry
-warnings count like any other.
+**Fixtures.** 3DBenchy and [106 other parts](x1c-validation.md). Each has a Studio
+listing with a recorded digest. Models that trip one of our geometry warnings count like
+any other.
 
 **Configuration.** All 107 listings carry the same 618 Studio settings:
 X1 Carbon, 0.4 mm nozzle, 0.20 mm Standard, Bambu PLA Basic, textured PEI,
@@ -52,9 +51,9 @@ well, but their G-code is our own generic listing.
 
 **Not in scope** are Arachne perimeters, supports, scarf seams and several
 materials. Arachne is in scope where Studio uses it to fill narrow solids. The
-ledger lists all settings [without a port](studio-ledger.md#not-ported), and
-[options of our own](studio-ledger.md#options-of-our-own) that Studio does not have.
-With one of these, our older algorithms make the paths of the plate. They are frozen.
+ledger lists all settings [without a port](studio-ledger.md#not-ported), and the
+[few things](studio-ledger.md#ours-alone) that Studio does not have. There are no other
+algorithms: if Studio's setting has no port, the slice goes on without it.
 
 **Source.** The tag
 [v02.09.02.62](https://github.com/bambulab/BambuStudio/tree/v02.09.02.62)
@@ -93,6 +92,7 @@ disagree, the listing shows that we misread the source.
 - Keeping or dropping a port because of its effect on a metric.
 - Branches for a particular model, or paths copied from a listing.
 - Our own heuristic where Studio has an algorithm.
+- An option that Studio does not have, if it changes paths.
 
 A faithful port can make a number worse while a neighbouring step still
 differs. Keep the port, record the change and port the neighbour.
@@ -110,38 +110,41 @@ how fast each wall may print over air, compare the volume of each path with its
 replayed length, and ask of each long way without a retraction what Studio's rule
 asks. A preview or an export fails if a wall over air was not checked.
 
-If objects are printed one after another, **Validation** warns where the head or the
-rods could hit a finished one. It has Studio's rule for that and one of our own, which is
-[stricter](studio-ledger.md#differences-that-remain). The export has files for a single
-part only.
+If objects are printed one after another, **Validation** refuses what Studio refuses, by
+Studio's own rule, and nothing else for the head and the rods. The export has files for a
+single part only.
 
 The check for bridge landings only warns. Studio itself ends lines of bridges
 beyond their support, and a file with its paths has to have them. The app and
-the command line say how many moves have such an end.
+the command line say how many moves have such an end. So does the check for a nozzle that
+goes through a finished object, which Studio does on some ways without a lift: it is a
+note in the app.
 
 Studio does not make these checks, and some of its paths fail them. With the
-stock preset, 72 of the 107 fixtures pass the X1C export with **Studio**, 18 of
+stock preset, 72 of the 107 fixtures pass the X1C export, 18 of
 them with a warning of bridges, the Benchy among them. Each of the 72 files has
 the executable block of Studio, byte for byte. The other 35 are blocked: 14
 have a wall of more than 19 mm or a line of more than 14 mm over air, 10 a
 cantilever of more than 3 mm, 8 a region too small for a path and 3 a part that
-starts in the air. 66 pass with **Shorter travel**.
+starts in the air.
+
+`scripts/check-x1c-islands.py` measures the same from a listing alone. For the 107
+fixtures it agrees with our checks. It cannot see the 8 parts that are blocked for an
+island without a line, and it counts an arc of a bridge as one move where our check counts
+its lines.
 
 The files also have the lines that the printer needs around the layers: the
 spaghetti detector, the power loss recovery, the scan of the first layer and the
-exhaust fan. The checks demand them with every path order. The writer and the checks
-take these lines from the same stage, though, so only a comparison with Studio finds a
-wrong one.
+exhaust fan. The checks demand them. The writer and the checks take these lines from the
+same stage, though, so only a comparison with Studio finds a wrong one.
 
 ## State
 
 **All 107 fixtures are equal, byte for byte.** `crates/clipper6` has Studio's
 polygon kernel and `crates/studio` its slicing algorithms, both on Studio's
-integer grid. `crates/slicer/src/native` runs them as stages. They make the
-paths when **Path order** is **Studio**, the default for all imported and
-built-in processes, unless an object has one of our
-[own options](studio-ledger.md#options-of-our-own) or does not stand on the bed. The
-[port ledger](studio-ledger.md) lists each port and what is left.
+integer grid. `crates/slicer/src/native` runs them as stages. They make the paths of
+every print, and nothing else does. The [port ledger](studio-ledger.md) lists each port
+and what is left.
 
 Studio always writes the printer's time-lapse hook, 13 lines for each layer. The
 printer skips it unless it records, which is a choice at the start of a print,
@@ -251,9 +254,11 @@ as near and as high as Studio allows. 180 random combinations of settings on ran
 plates, which are 1,440 prints, are equal as well, and so are 342 on 60 other plates. A
 part alone on the plate only gets another place.
 
-Studio does not slice a plate if the head or the rods could hit a finished object. The
-comparison fails if our check finds nothing on such a plate, and says how many prints
-only our check blocks.
+Studio does not slice a plate if the head or the rods could hit a finished object, or if
+one stands on an excluded area. The comparison fails if our check says something else, in
+either direction. **In 1,344 prints of random plates, with 12 sets of values for the head,
+the rods and the lid, Studio and we refuse the same 551**, and the other listings are
+equal. So are the results for 52 plates right at the limits.
 
 An object can have settings of its own. About 350 random edits of one of two objects,
 on 12 plates printed by layer and by object, are equal, too.
@@ -284,9 +289,11 @@ Linux, `SLICER_BBL_MANIFEST` has to name them for every command on this page tha
 `studio_parity`. The [build for Linux](../crates/studio/oracle/README.md#on-linux) leaves
 them next to the program: `SLICER_BBL_MANIFEST=STUDIO/profiles/BBL.json cargo run …`.
 
-`CORPUS/cases/NAME` has `part.stl`, `app.gcode`, which the installed Bambu
-Studio wrote, and `reference.gcode`. Most models are not ours to publish, so the
-corpus is not part of the repository. In its directory
+`CORPUS/cases/NAME` has `part.stl`, `app.gcode`, which the installed Bambu Studio wrote,
+and `reference.gcode`. `scripts/studio-app-listings.py CORPUS` writes each missing
+`app.gcode` with the installed app on a Mac. Then `corpus.py references CORPUS` and
+`corpus.py app CORPUS` make the reference and compare the two. Most models are not ours to
+publish, so the corpus is not part of the repository. In its directory
 `shasum -a 256 -c docs/studio-corpus.sha256` verifies a copy.
 
 ```sh
@@ -407,6 +414,14 @@ is the whole executable block. One part also has the sparse infill of a grid and
 gyroids, and the walls start where Studio starts them with each place for seams. Random
 seams are compared on Linux only.
 
+The modules in `crates/slicer/tests/studio` check the rest without Studio. `edits.rs`
+says for 41 numbers and 5 switches which stage of an object is the first that may run
+again, that copies share their work and that a setting of one object stays there.
+`whole.rs` checks by geometry that parts with 0, 1 or 2 walls and a density of 100, 15
+or 0% have no gaps and no line twice, and that solid layers, bridges and islands are
+where the settings want them. `clearance.rs` has plates right at the limits of Studio's
+rule for the head and the rods.
+
 `crates/studio/examples/parity.rs` gives each algorithm the state that
 Studio had and compares the results bit by bit. It reads the dumps that
 `corpus.py dumps` writes.
@@ -475,9 +490,9 @@ listings. It fails if one of these does not hold:
 - Undoing an edit of a speed also recomputes nothing with the cache of the app, 384 MiB.
   For each part the tool prints how much the slices before and after the edit need, and
   how much ran again. Three parts are too large, and `TOO_LARGE` in `architecture.rs`
-  names them: `held-out-torture` needs 560 MiB, `reserve-cap` 442 and
-  `development-gear` 414. The tool fails if the undo runs anything for another part, or if
-  one of the three fits. The largest part that fits needs 315 MiB. If a part outgrows the
+  names them: `held-out-torture` needs 556 MiB, `reserve-cap` 439 and
+  `development-gear` 411. The tool fails if the undo runs anything for another part, or if
+  one of the three fits. The largest part that fits needs 312 MiB. If a part outgrows the
   cache, make `Stage::bytes()` smaller or the cache larger, and leave the list as it is.
 - The move runs none of the stages that make the paths of a part.
 - A stage only runs after an edit if something before it gave another output,
@@ -533,12 +548,15 @@ threshold, but the areas that **Open tops** finds with it.
 Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
-All of it holds for the 107 parts. In the median an edit of a speed, an
-acceleration, a retraction or the seam costs 3 to 13% of the work of a cold
-slice, and one of infill, walls, shells or bridges up to 28%, each 0.1 to 0.4 s. Four top
-layers in place of five cost nothing, as their thickness asks for five anyway. The move
-costs 12% and the box in the mesh 68%. The tool gives the cache 3 GiB, so that it holds
-two edits of the largest part. Only the undo with the cache of the app has less.
+The run over all 107 parts takes hours. The last one was on 28 December 2026, before the
+older engine was removed, and all of it held. In the median an edit of a speed, an
+acceleration, a retraction or the seam cost 3 to 13% of the work of a cold slice, and
+one of infill, walls, shells or bridges up to 28%, each 0.1 to 0.4 s. Four top layers in
+place of five cost nothing, as their thickness asks for five anyway. The move cost 12%
+and the box in the mesh 68%. With today's stages the undo with the cache of the app was
+checked for all 107 parts, and the rest for five of them. The tool gives the cache 3 GiB,
+so that it holds two edits of the largest part. Only the undo with the cache of the app
+has less.
 
 With `--every-setting` the tool changes each number among the settings instead,
 to another value and to zero. It starts from 20 configurations:
@@ -553,11 +571,11 @@ to another value and to zero. It starts from 20 configurations:
   and both partial and not detected,
 - thick bridges of another flow and direction.
 
-These are about 3,500 edits for each part, and hours for a large one. 28 small parts,
-24 of them from the corpus, keep the promises from the standard one, no infill, gyroids,
-lines along the axes, no top layers, no hops and no default acceleration. One small part
-keeps them from all 20, printed by layer. A layer height of 0 gives a tall part more
-layers than this cache can hold, so the tool names that edit and leaves it out.
+These are about 3,500 edits for each part, and hours for a large one. One small part,
+`development-cube`, keeps the promises from all 20, printed by layer. Earlier revisions,
+which still had another engine, kept them for 28 small parts from seven of these. A
+layer height of 0 gives a tall part more layers than this cache can hold, so the tool
+names that edit and leaves it out.
 
 `crates/slicer/tests/studio/architecture.rs` makes these checks on small parts, by layer
 and by object, without the fresh process.
@@ -567,9 +585,8 @@ and by object, without the fresh process.
 The goal is reached when all of these hold.
 
 1. Every port in the [ledger](studio-ledger.md) equals Studio, and each
-   difference that remains there has been accepted. On a plate that the ports
-   cover, no step of ours without a counterpart in Studio alters a path. With one of
-   our [own options](studio-ledger.md#options-of-our-own) this does not hold.
+   difference that remains there has been accepted. No step of ours without a
+   counterpart in Studio alters a path.
 2. The executable block of all 107 fixtures equals the reference, byte for
    byte.
 3. The graph keeps its promises on all of them.
