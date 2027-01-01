@@ -1514,7 +1514,7 @@ impl Slicer {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(spec.label))
+                    .child(div().flex_1().min_w_0().child(spec.label))
                     .when(
                         object.is_none() && self.profiles.job.overrides.contains(key),
                         |d| {
@@ -1541,8 +1541,9 @@ impl Slicer {
                             div()
                                 .id(("opt-field", ix))
                                 .flex()
+                                .flex_none()
                                 .items_center()
-                                .w(px(if object.is_some() { 76. } else { 110. }))
+                                .w(px(if object.is_some() { 90. } else { 110. }))
                                 .h(px(26.))
                                 .px_2()
                                 .rounded_sm()
@@ -1630,7 +1631,7 @@ impl Slicer {
                 .text_color(rgb(ACCENT_HOVER))
                 .on_click(cx.listener(move |s, _, _, cx| s.choose(switch, None, object, cx)))
         });
-        let head = div().flex().items_center().gap_2().child(div().flex_1().child(switch.label()));
+        let head = div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(switch.label()));
         let global = object.is_some() && !own;
         div()
             .flex()
