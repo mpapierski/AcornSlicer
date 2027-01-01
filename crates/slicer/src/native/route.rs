@@ -2,7 +2,7 @@
 use super::seams::Starts;
 use super::{
     At, Brims, Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult,
-    StageView, path_bytes,
+    StageView, Told, path_bytes,
 };
 use crate::kinematics::Feeds;
 use crate::settings::on;
@@ -16,7 +16,7 @@ use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Part, Stroke};
-use studio::speed::{Speeds, WallSpeeds};
+use studio::speed::{Easing, Speeds, WallSpeeds};
 use studio::walls;
 
 /// The strokes of an object on one layer, in the order and direction of printing. They are
@@ -82,8 +82,13 @@ fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
         bridge: s.bridge_mm_s.mm_s(),
         first_layer: s.first_layer_mm_s.map(Speed::mm_s),
         flow: s.max_flow_mm3_s(),
-        smoothing: s.smooth_coefficient_milli as f32 / 1000.,
     }
+}
+
+/// How loops speed up. None does it in steps.
+fn easing(s: &SpeedSettings) -> Option<Easing> {
+    let rate = s.smooth_coefficient_milli as f32 / 1000.;
+    (rate > 0.).then(|| Easing { speeds: wall_speeds(s), rate })
 }
 
 /// Studio's names for the speeds of a print. An object above the bed may have a gap below it.
@@ -112,8 +117,8 @@ struct Contents {
     walls: Artifact<Collections>,
     fills: Artifact<Collections>,
     starts: Artifact<Starts>,
-    /// What its loops speed up to gradually, if it has any on this layer that change their speed.
-    speeds: Option<WallSpeeds>,
+    /// How its loops speed up gradually, if it has any on this layer that change their speed.
+    easing: Option<Easing>,
     /// Whether some of the walls over air touch the bed, from a layer above the first.
     bridges_on_bed: bool,
 }
@@ -154,7 +159,7 @@ type Paths = (Artifact<Shapes>, Artifact<Walls>);
 /// What decides the speeds of an object's walls.
 struct OfObject {
     /// If they change gradually where the support from below does.
-    speeds: Option<WallSpeeds>,
+    easing: Option<Easing>,
     /// Those over air can be higher than their layer.
     thick: bool,
 }
@@ -172,7 +177,7 @@ impl Unordered {
             let ((places, islands), of) = (&**shapes, &of_objects[slot]);
             let (print_z, walls) = (places.at(layer)?.print_z, walls.at(layer)?.clone());
             let parted = || walls.0.iter().any(|c| walls::has_parts(&c.entities));
-            let speeds = of.speeds.clone().filter(|_| parted());
+            let easing = of.easing.clone().filter(|_| parted());
             let mut overhangs = walls.0.iter().map(|c| walls::overhangs_touch_bed(&c.entities, print_z));
             Some(Contents {
                 placement: placements[slot],
@@ -181,7 +186,7 @@ impl Unordered {
                 walls,
                 fills: fills.at(layer)?.clone(),
                 starts: starts.at(layer)?.clone(),
-                speeds,
+                easing,
             })
         };
         let step = |step: Step, objects| {
@@ -394,8 +399,9 @@ struct Print {
     /// Where the bed starts for the machine, from whose zero the nozzle comes. In micrometres.
     bed_um: crate::Point,
     /// Loops are cut where they speed up gradually, if their object wants that. A wipe goes back
-    /// over the cuts, and what comes next starts from its end.
-    eased: bool,
+    /// over the cuts, and what comes next starts from its end. The layers that do it get the speeds
+    /// with their paths.
+    eased: Told,
     /// The steps that it gets are layers of one object each.
     one_by_one: bool,
 }
@@ -412,11 +418,10 @@ impl Stage for Print {
             Some(um) => format!("{um} µm for the first scan"),
             None => "none between layers".into(),
         };
-        let eased = on(self.eased);
         let sequence = if self.one_by_one { "One object after another" } else { "Layers of the plate" };
         format!(
-            "{sequence} · walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {eased}",
-            self.seam_gap_um
+            "{sequence} · walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {}",
+            self.seam_gap_um, self.eased.0
         )
     }
     fn run(&self, (layer, left): &Self::Input) -> Result<Ordered> {
@@ -471,7 +476,7 @@ impl Stage for Print {
                 fills: &object.fills.0,
             };
             let walls = Loops {
-                smooth: object.speeds.as_ref(),
+                smooth: object.easing.as_ref(),
                 bridges_on_bed: object.bridges_on_bed,
                 ..loops
             };
@@ -514,17 +519,14 @@ impl RouteBranch {
         };
         let each_layer = planning.machine.retraction.on_layer_change;
         let wipes = planning.wipe.enabled && (each_layer || planning.scans_first_layer());
-        let speed = &planning.machine.speed;
-        let smooth = speed.smooth_coefficient_milli > 0;
+        let easing = easing(&planning.machine.speed);
+        let smooth = easing.is_some();
         let of_object = |object: &Object| {
-            let eased = smooth && object.walls.eased;
-            OfObject {
-                speeds: eased.then(|| wall_speeds(speed)),
-                thick: eased && object.walls.thick_overhangs,
-            }
+            let easing = easing.clone().filter(|_| object.walls.eased);
+            OfObject { thick: easing.is_some() && object.walls.thick_overhangs, easing }
         };
         let of_objects: Vec<_> = objects.iter().map(of_object).collect();
-        let eased = of_objects.iter().any(|object| object.speeds.is_some());
+        let eased = of_objects.iter().any(|object| object.easing.is_some());
         let reaches = of_objects.iter().any(|object| object.thick);
         let start = Left {
             head: Head::new(Point::default()),
@@ -547,7 +549,7 @@ impl RouteBranch {
                     wipe_um: wipes.then_some(planning.wipe.distance_um),
                     each_layer: wipes && each_layer,
                     bed_um: planning.job.firmware.origin_um,
-                    eased,
+                    eased: Told(on(eased).into()),
                     one_by_one,
                 },
                 |layer| layer.left.clone(),

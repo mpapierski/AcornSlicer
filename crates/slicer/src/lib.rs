@@ -846,7 +846,6 @@ impl Paces {
         if planning.raft_gap_nm < 0 {
             reads.also(&pace.speeds, &[LayerHeight]);
         }
-        reads.switches(&pace.speeds, &[Switch::SmoothSpeeds]);
         let mut keys = vec![SlowShortLayers, Diameter, Multiplier, TravelSpeed];
         if planning.job.slowdown.enabled {
             keys.extend([MinLayerTime, MinPrintSpeed]);

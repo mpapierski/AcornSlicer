@@ -20,7 +20,7 @@ use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
 use studio::order::{self, Head, Loops, Part};
 use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Position, Seams, Visibility, Wall};
-use studio::speed::{Speeds, WallSpeeds};
+use studio::speed::{Easing, Speeds, WallSpeeds};
 use studio::surfaces::{self, Kind, Shell, Surface};
 use studio::{Flow, arcs, brim, elephant_foot, external, scale, slices, walls};
 
@@ -675,7 +675,6 @@ const SPEEDS: Speeds = Speeds {
         bridge: 50.,
         first_layer: Some(50.),
         flow: 21.,
-        smoothing: 150.,
     },
     sparse: 270.,
     solid: 250.,
@@ -687,11 +686,12 @@ const SPEEDS: Speeds = Speeds {
     small_radius: 0.,
     base: 50.,
 };
+const EASING: Easing = Easing { speeds: SPEEDS.walls, rate: 150. };
 
 /// Every path in the order of printing, over the whole print, with the walls and fills that
 /// Studio had.
 fn check_order(dump: &Dump, report: &mut Report, seams: &[Seams]) {
-    let (gap, smooth) = (40000. * 0.15, Some(&SPEEDS.walls));
+    let (gap, smooth) = (40000. * 0.15, Some(&EASING));
     let loops = |on_bed| Loops { clockwise: false, gap, smooth, on_bed, bridges_on_bed: on_bed };
     let shift = polygon(&serde_json::json!([dump.at("object", "object", -1).unwrap()["shift"]]));
     let mut head = Head::new(Point::default());

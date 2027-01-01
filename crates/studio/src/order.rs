@@ -4,7 +4,7 @@
 //! `Wipe::wipe()`; Prusa Research, Bambu Lab and contributors).
 use crate::extrusion::{Collection, Entity, Loop, Path, Role, chained};
 use crate::scale;
-use crate::speed::WallSpeeds;
+use crate::speed::Easing;
 use clipper6::sort::std_sort;
 use clipper6::{ExPolygon, Point, Polyline};
 use std::hash::{Hash, Hasher};
@@ -64,7 +64,7 @@ pub struct Loops<'a> {
     /// Left open at the end of a loop, in units.
     pub gap: f64,
     /// `smooth_speed_discontinuity_area`
-    pub smooth: Option<&'a WallSpeeds>,
+    pub smooth: Option<&'a Easing>,
     /// `path_touches_bed()`, on the first layer.
     pub on_bed: bool,
     /// The same for walls over air, which can be thicker than their layer.
@@ -182,7 +182,7 @@ fn print(
             let wall = l.paths.first().is_some_and(|path| path.role.is_perimeter());
             let paths = l.clipped(loops.gap);
             let paths = match loops.smooth {
-                Some(speeds) if wall => speeds.smooth(paths, |path| loops.on_bed(path)),
+                Some(easing) if wall => easing.smooth(paths, |path| loops.on_bed(path)),
                 _ => paths,
             };
             (paths, Some(length))

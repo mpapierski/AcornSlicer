@@ -565,6 +565,55 @@ fn an_edit_of_any_switch_equals_a_cold_slice() {
     }
 }
 
+/// Stages that have a switch in their key although it changed nothing here, and when it does.
+const WITHOUT_EFFECT: [(&str, Switch, &str); 3] = [
+    ("Classic walls", Switch::ArcFitting, "Walls keep more points for arcs, if a curve has them"),
+    ("Print order", Switch::LayerRetraction, "Another path can be the nearest from where a wipe ends"),
+    ("Print order", Switch::Wipe, "As above"),
+];
+
+/// A stage that only reports a setting, or hands it on, would run again without a reason.
+#[test]
+fn a_stage_with_a_switch_in_its_key_gives_something_else() {
+    let base = options();
+    // Whether one of the runs with the same input as before gave something else.
+    let mut changes = BTreeMap::<(&str, Switch), bool>::new();
+    for plate in [sloped(), joint()] {
+        let engine = Slicer::default();
+        let first = slice_with_procedures(&engine, &plate, &base);
+        let old = places(&first);
+        for (switch, edit) in SWITCHES {
+            let mut edited = base;
+            edit(&mut edited);
+            let now = slice_with_procedures(&engine, &plate, &edited);
+            for (place, event) in places(&now) {
+                let before = old.get(&place).filter(|old| old.input == event.input && old.key != event.key);
+                if let Some(before) = before {
+                    *changes.entry((place.0, switch)).or_default() |= before.output != event.output;
+                }
+            }
+        }
+    }
+    let without: Vec<_> = changes.into_iter().filter(|(_, changed)| !changed).map(|(at, _)| at).collect();
+    assert_eq!(without, WITHOUT_EFFECT.map(|(stage, switch, _)| (stage, switch)));
+}
+
+/// No wall of a box gets another speed on its way, so how it would do that is in no key.
+#[test]
+fn smooth_speeds_run_nothing_where_no_speed_changes() {
+    let (engine, mut plate) = (Slicer::default(), Plate::new([256.; 2]));
+    plate.add("box", Mesh::cuboid([0.; 3], [20., 20., 4.])).unwrap();
+    slice(&engine, &plate, &options());
+    for milli in [0, 80_000] {
+        let mut edited = options();
+        assert_ne!(edited.planning.machine.speed.smooth_coefficient_milli, milli);
+        edited.planning.machine.speed.smooth_coefficient_milli = milli;
+        let edited = slice(&engine, &plate, &edited);
+        let names: BTreeSet<_> = ran(&edited).map(|event| event.node.name).collect();
+        assert_eq!(names, BTreeSet::new(), "{milli}");
+    }
+}
+
 /// The checks and the listing get the same from the stages before them after most of these edits,
 /// so that only their own keys can make them run again.
 #[test]
@@ -628,7 +677,6 @@ fn texts_of_stages_name_the_switches_in_their_keys() {
             Switch::LayerRetraction, Switch::InfillRetraction, Switch::LiftStrategy, Switch::Wipe,
             Switch::FirstLayerScan,
         ]),
-        ("Path speeds", &[Switch::SmoothSpeeds]),
         ("Layer G-code", &[Switch::OverhangFan]),
         ("Part fan", &[Switch::OverhangFan, Switch::FullFanLayer, Switch::SlowLayerFan]),
         ("Printer commands", &[Switch::FirstLayerScan]),

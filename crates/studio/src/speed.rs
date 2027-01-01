@@ -12,7 +12,7 @@ use std::hash::{Hash, Hasher};
 /// `smooth_speed_step`, in mm/s: smaller jumps stay.
 const JUMP: f64 = 10.;
 
-/// Speeds of walls and bridges, in mm/s: all that decides how the speed of a loop changes.
+/// Speeds of walls and bridges, in mm/s.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallSpeeds {
     pub inner_wall: f64,
@@ -25,17 +25,30 @@ pub struct WallSpeeds {
     pub first_layer: Option<f64>,
     /// `filament_max_volumetric_speed`, in mm³/s.
     pub flow: f64,
-    /// `smooth_coefficient` times `filament_velocity_adaptation_factor`: speeds of loops rise
-    /// with this times the square of the distance in mm. Zero for steps.
-    pub smoothing: f32,
 }
 
 impl Hash for WallSpeeds {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { inner_wall, outer_wall, overhangs, bridge, first_layer, flow, smoothing } = *self;
+        let Self { inner_wall, outer_wall, overhangs, bridge, first_layer, flow } = *self;
         [inner_wall, outer_wall, bridge, flow].map(f64::to_bits).hash(h);
         overhangs.map(|speeds| speeds.map(f64::to_bits)).hash(h);
-        (first_layer.map(f64::to_bits), smoothing.to_bits()).hash(h);
+        first_layer.map(f64::to_bits).hash(h);
+    }
+}
+
+/// What decides how the speed of a loop changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Easing {
+    pub speeds: WallSpeeds,
+    /// `smooth_coefficient` times `filament_velocity_adaptation_factor`, more than zero: speeds
+    /// rise with this times the square of the distance in mm.
+    pub rate: f32,
+}
+
+impl Hash for Easing {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let Self { speeds, rate } = self;
+        (speeds, rate.to_bits()).hash(h);
     }
 }
 
@@ -131,12 +144,14 @@ impl WallSpeeds {
         }
         if self.flow > 0. { speed.min(fastest) } else { speed }
     }
+}
 
+impl Easing {
     /// `smooth_speed_discontinuity_area()`: cuts the paths of a loop where the speed has to
     /// change by more than a step, into parts whose `smooth_speed` rises gradually. `on_bed` is
     /// `path_touches_bed()`.
     pub fn smooth(&self, paths: Vec<Path>, on_bed: impl Fn(&Path) -> bool) -> Vec<Path> {
-        if paths.len() <= 1 || self.smoothing == 0. {
+        if paths.len() <= 1 {
             return paths;
         }
         self.transitions(self.merged(paths, on_bed))
@@ -151,7 +166,7 @@ impl WallSpeeds {
         };
         let mut out: Vec<Vec<Path>> = Vec::new();
         for mut path in paths {
-            path.smooth_speed = self.of(&path, on_bed(&path));
+            path.smooth_speed = self.speeds.of(&path, on_bed(&path));
             match out.last_mut() {
                 Some(group) if alike(&group[group.len() - 1], &path) => group.push(path),
                 _ => out.push(vec![path]),
@@ -220,7 +235,7 @@ impl WallSpeeds {
     /// `mapping_speed()`: reached after a distance in units from a stop.
     fn after(&self, distance: f64) -> f64 {
         let distance = unscale(distance);
-        if distance <= 0. { 0. } else { f64::from(self.smoothing) * (distance * distance) }
+        if distance <= 0. { 0. } else { f64::from(self.rate) * (distance * distance) }
     }
 
     /// `split_and_mapping_speed()`: moves the start of the group to `out` in steps between
@@ -241,7 +256,7 @@ impl WallSpeeds {
         }
         let step = scale(STEP);
         let divisible = |length: f64| !(length < step || length - step < step / 2.);
-        let reached = |speed: f64| scale((speed / f64::from(self.smoothing)).sqrt());
+        let reached = |speed: f64| scale((speed / f64::from(self.rate)).sqrt());
         let mut x = reached(from);
         let mut total = reached(to) - x;
         if total > most {
@@ -404,7 +419,6 @@ mod tests {
             bridge: 50.,
             first_layer: Some(40.),
             flow: 20.,
-            smoothing: 0.,
         };
         Speeds {
             walls,
@@ -465,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_wall_speeds_up_from_a_bridge_that_touches_the_bed() {
-        let walls = WallSpeeds { smoothing: 150., ..speeds(0., 0.).walls };
+        let walls = Easing { speeds: speeds(0., 0.).walls, rate: 150. };
         let line = |role, from: f64, to: f64| {
             let points = [from, to].map(|x| Point { x: scale(x) as i32, y: 0 }).to_vec();
             Path { polyline: Polyline { points }, ..path(role) }

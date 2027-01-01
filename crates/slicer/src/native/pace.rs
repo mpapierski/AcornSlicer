@@ -55,7 +55,7 @@ impl Stage for PathSpeeds {
             speeds.map(|mm_s| if mm_s == 0. { "–".into() } else { mm_s.to_string() }).join("/")
         });
         format!(
-            "First layer {} · its bottom {} · outer walls {} · inner walls {} · overhangs {overhangs} · loops up to {} mm radius {} · sparse fill {} · gaps {} · solid fill {} · vertical shells {} · top {} · bridges {} mm/s · max {} mm³/s · smoothing {}",
+            "First layer {} · its bottom {} · outer walls {} · inner walls {} · overhangs {overhangs} · loops up to {} mm radius {} · sparse fill {} · gaps {} · solid fill {} · vertical shells {} · top {} · bridges {} mm/s · max {} mm³/s",
             walls.first_layer.map_or("auto".into(), speed),
             speed(all.first_layer_infill),
             speed(walls.outer_wall),
@@ -68,8 +68,7 @@ impl Stage for PathSpeeds {
             speed(all.vertical_shell),
             speed(all.top),
             speed(walls.bridge),
-            walls.flow,
-            walls.smoothing
+            walls.flow
         )
     }
     fn run(&self, layer: &Strung) -> Result<Planned> {
